@@ -246,6 +246,7 @@ export function AiSettingsPage() {
                           />
                           <Tooltip.Content>{tr('Fetch available models', '获取可用模型')}</Tooltip.Content>
                         </Tooltip>
+                        <ComboBox.Trigger />
                       </ComboBox.InputGroup>
                       <ComboBox.Popover>
                         <ListBox>
@@ -315,6 +316,7 @@ function ModelDiscoveryButton({
         });
       }}
       size="sm"
+      slot={null}
       variant="ghost"
     >
       <Download aria-hidden="true" className="size-4" />

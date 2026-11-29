@@ -53,7 +53,7 @@ export function LoadingPage() {
       role="status"
       title="Preparing the admin workspace"
     >
-      <Spinner aria-label="Loading admin workspace" color="accent" />
+      <Spinner aria-hidden="true" color="accent" />
       <UsersLink />
     </SystemPage>
   );
