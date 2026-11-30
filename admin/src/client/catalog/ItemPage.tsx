@@ -10,6 +10,7 @@ import { useTranslate } from '../../settings/i18n';
 import { listRecentTaskJobs } from '../../tasks/taskApi';
 import { useClientAuth } from '../auth/ClientAuthContext';
 import { getChildren, getItem, getLibraries, getSimilarItems, toggleFavorite, togglePlayed, type Library, type MediaItem } from '../api/catalogApi';
+import { prewarmStreamRoutes } from '../api/streamRoutes';
 import { ExternalPlayButton } from '../playback/ExternalPlayButton';
 import { MediaImage } from '../ui/MediaImage';
 import { MediaTile } from '../ui/MediaTile';
@@ -52,6 +53,11 @@ export function ItemPage() {
   const recommendationItemType = item?.Type === 'Movie' || item?.Type === 'Series' ? item.Type : undefined;
   const isMetadataPartial = item?.MetadataState === 'Partial'
     && (item.Type === 'Movie' || item.Type === 'Series');
+
+  // Playback usually follows; have the route measurement ready by then.
+  useEffect(() => {
+    if (id) prewarmStreamRoutes();
+  }, [id]);
 
   useEffect(() => {
     if (!id) return;

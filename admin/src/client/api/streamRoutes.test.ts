@@ -9,6 +9,10 @@ import {
   resolveStreamUrl,
   selectStreamOrigin,
   setStreamRoutePreference,
+  STREAM_ROUTE_FAILED_EVENT,
+  STREAM_ROUTE_ORDER_KEY,
+  STREAM_ROUTE_PROBE_KEY,
+  streamOriginForPlayback,
   streamRouteCandidates,
   type StreamRoute,
 } from './streamRoutes';
@@ -29,12 +33,15 @@ function delayed(ms: number, response: () => Response): Promise<Response> {
   return new Promise((resolve) => { setTimeout(() => { resolve(response()); }, ms); });
 }
 
-/** Serves the address list and pings; `delays` maps an origin to its ping time, `null` for unreachable. */
+/**
+ * Serves the address list and pings; `delays` maps an origin to its ping time,
+ * `null` for unreachable and `'hang'` for a ping that only ends when aborted.
+ */
 function stubServer(
-  delays: Record<string, number | null>,
+  delays: Record<string, number | null | 'hang'>,
   addresses = [{ Name: 'Fast', Url: `${FAST}/` }, { Name: 'Slow', Url: SLOW }],
 ) {
-  const fetchMock = vi.fn((input: RequestInfo | URL) => {
+  const fetchMock = vi.fn((input: RequestInfo | URL, init?: RequestInit) => {
     const url = urlOf(input);
     if (url.pathname === '/System/StreamAddresses') {
       return Promise.resolve(new Response(JSON.stringify({ Addresses: addresses }), {
@@ -44,6 +51,11 @@ function stubServer(
     if (url.pathname === '/System/Ping') {
       const delay = delays[url.origin];
       if (delay === null || delay === undefined) return Promise.reject(new TypeError('Failed to fetch'));
+      if (delay === 'hang') {
+        return new Promise<Response>((_resolve, reject) => {
+          init?.signal?.addEventListener('abort', () => { reject(new DOMException('Aborted', 'AbortError')); });
+        });
+      }
       return delayed(delay, () => new Response('TJXY Server'));
     }
     return Promise.resolve(new Response(url.origin));
@@ -140,4 +152,52 @@ it('picks up addresses added after the last measurement', async () => {
   await ensureStreamRoutes();
   expect(fetchMock).toHaveBeenCalledTimes(1);
   expect(activeStreamOrigin()).toBe(FAST);
+});
+
+function storedOrder(): unknown {
+  return JSON.parse(window.localStorage.getItem(STREAM_ROUTE_ORDER_KEY) ?? 'null');
+}
+
+it('starts playback once the first routes answered instead of waiting for a dead one', async () => {
+  stubServer({ [CURRENT]: 30, [FAST]: 1, [SLOW]: 'hang' });
+  const startedAt = performance.now();
+  await expect(streamOriginForPlayback(5000)).resolves.toBe(FAST);
+  expect(performance.now() - startedAt).toBeLessThan(1000);
+
+  // The probe still finishes in the background and records the dead route.
+  await ensureStreamRoutes();
+  expect(activeStreamOrigin()).toBe(FAST);
+  expect(storedOrder()).toEqual({ apiBase: CURRENT, origins: [FAST, CURRENT] });
+});
+
+it('plays at once from an older measurement and measures again in the background', async () => {
+  window.localStorage.setItem(STREAM_ROUTE_PROBE_KEY, JSON.stringify({
+    apiBase: CURRENT,
+    measuredAt: Date.now() - 60 * 60 * 1000,
+    routes: [route(CURRENT, 40), route(FAST, 5), route(SLOW, 80)],
+  }));
+  stubServer({ [CURRENT]: 1, [FAST]: 50, [SLOW]: 80 });
+
+  await expect(streamOriginForPlayback()).resolves.toBe(FAST);
+  await ensureStreamRoutes();
+  expect(activeStreamOrigin()).toBe(CURRENT);
+});
+
+it('publishes the order native players try, ending at the current address', async () => {
+  stubServer({ [CURRENT]: null, [FAST]: 1, [SLOW]: 20 });
+  await refreshStreamRoutes();
+  expect(storedOrder()).toEqual({ apiBase: CURRENT, origins: [FAST, SLOW, CURRENT] });
+
+  setStreamRoutePreference({ mode: 'manual', origin: SLOW });
+  expect(storedOrder()).toEqual({ apiBase: CURRENT, origins: [SLOW] });
+});
+
+it('drops a route a native player reported as failed', async () => {
+  stubServer({ [CURRENT]: 30, [FAST]: 1 });
+  await refreshStreamRoutes();
+  expect(activeStreamOrigin()).toBe(FAST);
+
+  window.dispatchEvent(new CustomEvent(STREAM_ROUTE_FAILED_EVENT, { detail: { origin: `${FAST}/` } }));
+  expect(activeStreamOrigin()).toBe(CURRENT);
+  expect(storedOrder()).toEqual({ apiBase: CURRENT, origins: [CURRENT] });
 });

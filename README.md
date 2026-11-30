@@ -198,8 +198,11 @@ audio, external-player links, and posters from the fastest one. API requests
 and the sign-in session always stay on the opened address. Users can switch to
 a specific line, or back to automatic, from the player page or their profile;
 clients re-read the address list whenever they check routes, so changes appear
-without signing in again. In automatic mode
-a failing line falls back to the next one, ending at the opened address.
+without signing in again. Measurements are kept for a day: playback starts
+on the best known line at once and the lines are re-measured in the
+background. In automatic mode a line that fails, shows nothing for 6 seconds,
+or keeps buffering for 10 seconds falls back to the next one, ending at the
+opened address, which is never timed out.
 
 Every address must proxy to this server without rewriting paths or query
 strings. Posters are fetched cross-origin with the bearer token, so every

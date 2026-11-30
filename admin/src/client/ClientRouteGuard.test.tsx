@@ -13,7 +13,7 @@ vi.mock('./auth/ClientAuthContext', () => ({
   ClientAuthProvider: ({ children }: { children: unknown }) => children,
   useClientAuth: () => ({ user: auth.user, isLoading: false }),
 }));
-vi.mock('./api/streamRoutes', () => ({ ensureStreamRoutes: () => Promise.resolve() }));
+vi.mock('./api/streamRoutes', () => ({ prewarmStreamRoutes: () => undefined }));
 
 const mounts = vi.fn();
 

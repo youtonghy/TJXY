@@ -25,6 +25,10 @@ vi.mock('../auth/ClientAuthContext', () => ({
 }));
 vi.mock('../../tasks/taskApi', () => tasks);
 vi.mock('../api/playbackApi', () => playback);
+vi.mock('../api/streamRoutes', async (importOriginal) => ({
+  ...await importOriginal<typeof import('../api/streamRoutes')>(),
+  prewarmStreamRoutes: () => undefined,
+}));
 vi.mock('../ui/MediaImage', () => ({
   MediaImage: ({ alt }: { alt: string }) => <div aria-label={alt} role="img" />,
 }));

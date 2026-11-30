@@ -1,7 +1,7 @@
 /* eslint-disable react-hooks/set-state-in-effect */
 import { Alert, Button, Label, ListBox, Select, Skeleton } from '@heroui/react';
 import { ArrowLeft, Captions, CircleAlert, Film, RotateCcw, SlidersHorizontal } from 'lucide-react';
-import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { Link, useNavigate, useParams, useSearchParams } from 'react-router-dom';
 import { getItem, togglePlayed, type MediaItem } from '../api/catalogApi';
 import {
@@ -37,6 +37,10 @@ interface SubtitleTrack {
 
 const TICKS_PER_SECOND = 10_000_000;
 const PROGRESS_INTERVAL_TICKS = 15 * TICKS_PER_SECOND;
+/** An alternate route that shows nothing for this long is replaced by the next one. */
+export const ROUTE_STARTUP_TIMEOUT_MS = 6000;
+/** An alternate route that keeps buffering this long during playback is replaced. */
+export const ROUTE_STALL_TIMEOUT_MS = 10_000;
 
 export function PlayerPage() {
   const tr = useTranslate();
@@ -67,6 +71,8 @@ export function PlayerPage() {
   const [state, setState] = useState<LoadState>('loading');
   const [playbackError, setPlaybackError] = useState<string>();
   const [autoplayBlocked, setAutoplayBlocked] = useState(false);
+  // Timeout (ms) after which the current alternate route is given up.
+  const [routeWatchdog, setRouteWatchdog] = useState<number>();
   const selectedSource = useMemo(
     () => sources.find((source) => source.Id === selectedSourceId),
     [selectedSourceId, sources],
@@ -252,6 +258,37 @@ export function PlayerPage() {
   const playerSrc = desktop || !ticket ? undefined : resolveStreamUrl(ticket.StreamUrl, streamOrigin);
   const usesHlsAdapter = !desktop && isHlsSource(playerSrc);
 
+  // In automatic mode a failing alternate route falls back to the next best
+  // one, ending at the current address, before an error is shown.
+  const failOver = useCallback((): boolean => {
+    if (routePreference.mode !== 'auto' || !streamOrigin || streamOrigin === getApiBaseUrl()) return false;
+    markStreamOriginFailed(streamOrigin);
+    const next = activeStreamOrigin();
+    if (next === streamOrigin) return false;
+    resumeTicksRef.current = desktop ? positionTicksRef.current : currentPositionTicks(videoRef.current);
+    setDesktopStartTicks(resumeTicksRef.current);
+    setPlaybackError(undefined);
+    setStreamOrigin(next);
+    return true;
+  }, [desktop, routePreference.mode, streamOrigin]);
+  const failOverRef = useRef(failOver);
+  useEffect(() => {
+    failOverRef.current = failOver;
+  }, [failOver]);
+
+  // A route that hangs without an error event would otherwise never be left.
+  useEffect(() => {
+    setRouteWatchdog(playerSrc ? ROUTE_STARTUP_TIMEOUT_MS : undefined);
+  }, [playerSrc]);
+  useEffect(() => {
+    if (routeWatchdog === undefined) return;
+    const timer = setTimeout(() => {
+      setRouteWatchdog(undefined);
+      failOverRef.current();
+    }, routeWatchdog);
+    return () => { clearTimeout(timer); };
+  }, [routeWatchdog]);
+
   useEffect(() => {
     autoplayAttemptedRef.current = false;
     setAutoplayBlocked(false);
@@ -259,7 +296,7 @@ export function PlayerPage() {
     let active = true;
     let detach: (() => void) | undefined;
     void attachHlsSource(videoRef.current, playerSrc, () => {
-      if (active) setPlaybackError('This HLS source could not be played. Choose another source.');
+      if (active && !failOverRef.current()) setPlaybackError('This HLS source could not be played. Choose another source.');
     }).then((cleanup) => {
       if (active) detach = cleanup;
       else cleanup();
@@ -339,16 +376,6 @@ export function PlayerPage() {
     setPlaybackError(undefined);
     setStreamOrigin(origin);
   };
-  // In automatic mode a failing alternate route falls back to the next best
-  // one, ending at the current address, before an error is shown.
-  const failOver = () => {
-    if (routePreference.mode !== 'auto' || !streamOrigin || streamOrigin === getApiBaseUrl()) return false;
-    markStreamOriginFailed(streamOrigin);
-    const next = activeStreamOrigin();
-    if (next === streamOrigin) return false;
-    switchRoute(next);
-    return true;
-  };
   const nextSource = sources[(sources.findIndex((source) => source.Id === selectedSource.Id) + 1) % sources.length];
 
   return (
@@ -405,6 +432,7 @@ export function PlayerPage() {
         ) : (
         <WebPlayerSurface
           onCanPlay={() => {
+            setRouteWatchdog(undefined);
             const video = videoRef.current;
             if (!video || autoplayAttemptedRef.current || !video.paused) return;
             autoplayAttemptedRef.current = true;
@@ -428,6 +456,11 @@ export function PlayerPage() {
           }}
           onPause={() => {
             if (startedRef.current) void reportPlaybackProgress(playbackState());
+          }}
+          onPlaying={() => { setRouteWatchdog(undefined); }}
+          onWaiting={() => {
+            // Buffering before the first frame stays under the startup timeout.
+            setRouteWatchdog((current) => current ?? ROUTE_STALL_TIMEOUT_MS);
           }}
           onPlay={() => {
             setAutoplayBlocked(false);

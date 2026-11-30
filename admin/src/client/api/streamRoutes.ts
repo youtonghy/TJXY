@@ -38,11 +38,23 @@ interface ProbeCache {
 
 export const STREAM_ROUTE_PREFERENCE_KEY = 'tjxy.streamRoute.preference';
 export const STREAM_ROUTE_PROBE_KEY = 'tjxy.streamRoute.probe';
+/**
+ * The order in which native players (desktop and mobile shells) try the
+ * routes: `{ apiBase, origins }`, best first, ending at the current address.
+ */
+export const STREAM_ROUTE_ORDER_KEY = 'tjxy.streamRoute.order';
+/** Native players report a route that failed to play with `detail.origin`. */
+export const STREAM_ROUTE_FAILED_EVENT = 'tjxy:stream-route-failed';
+/** A measurement younger than this is not repeated. */
 export const PROBE_TTL_MS = 10 * 60 * 1000;
+/** An older measurement still picks the route at once while a new one runs. */
+export const PROBE_USABLE_MS = 24 * 60 * 60 * 1000;
 const PING_ROUNDS = 3;
 const PING_TIMEOUT_MS = 2000;
 /** Longest a starting player waits for a probe before using the best known route. */
 export const PLAYBACK_ROUTE_WAIT_MS = 1500;
+/** Once one route answered, slightly faster ones may still finish within this time. */
+const FIRST_ROUTE_GRACE_MS = 200;
 const PING_BODY = 'TJXY Server';
 
 let routes: StreamRoute[] = [];
@@ -52,6 +64,7 @@ let preference: StreamRoutePreference = readPreference();
 let probing = false;
 let snapshot: StreamRoutesSnapshot = buildSnapshot();
 let inFlight: Promise<string> | undefined;
+let writtenOrder: string | undefined;
 const listeners = new Set<() => void>();
 
 // The desktop shell can switch servers; routes of the old server no longer apply.
@@ -62,10 +75,20 @@ if (typeof window !== 'undefined') {
     measuredAt = 0;
     emit();
   });
+  window.addEventListener(STREAM_ROUTE_FAILED_EVENT, (event) => {
+    const origin = (event as CustomEvent<{ origin?: unknown } | undefined>).detail?.origin;
+    if (typeof origin !== 'string') return;
+    try {
+      markStreamOriginFailed(normalizeOrigin(origin));
+    } catch {
+      // Not an origin; nothing to exclude.
+    }
+  });
 }
 
 function emit(): void {
   snapshot = buildSnapshot();
+  writeOrder();
   listeners.forEach((listener) => { listener(); });
 }
 
@@ -100,6 +123,29 @@ export function selectStreamOrigin(
       || (route.latencyMs === best.latencyMs && route.current)) best = route;
   }
   return best?.origin ?? apiBase;
+}
+
+/**
+ * The routes a player tries in turn: the selected one first, then the next
+ * fastest, ending at the current address, which never fails over. A manual
+ * choice is the only entry.
+ */
+export function streamOriginOrder(
+  candidates: readonly StreamRoute[] = routes,
+  choice: StreamRoutePreference = preference,
+  apiBase: string = getApiBaseUrl(),
+): string[] {
+  if (choice.mode === 'manual' && candidates.some((route) => route.origin === choice.origin)) return [choice.origin];
+  const ranked = candidates
+    .filter((route): route is StreamRoute & { latencyMs: number } => route.status === 'ok' && route.latencyMs !== undefined)
+    .sort((a, b) => a.latencyMs - b.latencyMs || Number(b.current) - Number(a.current));
+  const order: string[] = [];
+  for (const route of ranked) {
+    order.push(route.origin);
+    if (route.current) return order;
+  }
+  if (apiBase) order.push(apiBase);
+  return order;
 }
 
 export function activeStreamOrigin(): string {
@@ -139,15 +185,7 @@ export function markStreamOriginFailed(origin: string): void {
 export async function ensureStreamRoutes(): Promise<string> {
   if (inFlight) return inFlight;
   const apiBase = getApiBaseUrl();
-  if (!routes.length || routesApiBase !== apiBase) {
-    const cached = readProbeCache();
-    if (cached) {
-      routes = cached.routes;
-      routesApiBase = cached.apiBase;
-      measuredAt = cached.measuredAt;
-      emit();
-    }
-  }
+  hydrateFromCache(apiBase);
   let configured: { Name: string; Url: string }[];
   try {
     configured = await fetchConfiguredAddresses();
@@ -166,6 +204,29 @@ export async function ensureStreamRoutes(): Promise<string> {
   return probe(() => Promise.resolve(candidates));
 }
 
+/** Starts a background check of the routes, e.g. when a title is opened. */
+export function prewarmStreamRoutes(): void {
+  void ensureStreamRoutes().catch(() => undefined);
+}
+
+function hydrateFromCache(apiBase: string): void {
+  if (routes.length && routesApiBase === apiBase) return;
+  const cached = readProbeCache();
+  if (!cached) return;
+  routes = cached.routes;
+  routesApiBase = cached.apiBase;
+  measuredAt = cached.measuredAt;
+  emit();
+}
+
+/** A finished measurement for this server, recent enough to choose a route without waiting. */
+function hasUsableMeasurement(): boolean {
+  return routesApiBase === getApiBaseUrl()
+    && measuredAt > 0
+    && Date.now() - measuredAt <= PROBE_USABLE_MS
+    && routes.some((route) => route.status === 'ok');
+}
+
 function sameOrigins(current: readonly StreamRoute[], next: readonly StreamRoute[]): boolean {
   return current.length === next.length && current.every((route, index) => route.origin === next[index]?.origin);
 }
@@ -181,17 +242,32 @@ async function fetchConfiguredAddresses(): Promise<{ Name: string; Url: string }
 }
 
 /**
- * Resolves the origin for a stream that is about to start. A probe still in
- * flight may delay playback only briefly; afterwards the best route known so
- * far, at worst the current address, is used.
+ * Resolves the origin for a stream that is about to start. With an earlier
+ * measurement the stream starts at once and the routes are checked in the
+ * background. Otherwise playback waits until the first route answered (plus a
+ * short grace for a faster one), the probe finished, or `maxWaitMs` passed,
+ * whichever comes first; at worst the current address is used.
  */
 export function streamOriginForPlayback(maxWaitMs = PLAYBACK_ROUTE_WAIT_MS): Promise<string> {
-  let timer: ReturnType<typeof setTimeout> | undefined;
-  const deadline = new Promise<string>((resolve) => {
-    timer = setTimeout(() => { resolve(activeStreamOrigin()); }, maxWaitMs);
-  });
+  hydrateFromCache(getApiBaseUrl());
   const probed = ensureStreamRoutes().catch(() => activeStreamOrigin());
-  return Promise.race([probed, deadline]).finally(() => { clearTimeout(timer); });
+  if (hasUsableMeasurement()) return Promise.resolve(activeStreamOrigin());
+  return new Promise<string>((resolve) => {
+    let grace: ReturnType<typeof setTimeout> | undefined;
+    const finish = () => {
+      clearTimeout(deadline);
+      clearTimeout(grace);
+      unsubscribe();
+      resolve(activeStreamOrigin());
+    };
+    const deadline = setTimeout(finish, maxWaitMs);
+    const unsubscribe = subscribe(() => {
+      if (grace === undefined && routes.some((route) => route.status === 'ok')) {
+        grace = setTimeout(finish, FIRST_ROUTE_GRACE_MS);
+      }
+    });
+    void probed.then(finish);
+  });
 }
 
 function isFresh(timestamp: number): boolean {
@@ -217,17 +293,29 @@ async function probeAll(loadCandidates: () => Promise<StreamRoute[]>): Promise<s
   emit();
   try {
     const candidates = await loadCandidates();
-    routes = candidates;
+    // Earlier results stay visible until each route answers again, so a
+    // stream starting meanwhile can still use them.
+    const previous = new Map(routesApiBase === apiBase ? routes.map((route) => [route.origin, route]) : []);
+    routes = candidates.map((candidate) => {
+      const known = previous.get(candidate.origin);
+      return known ? { ...candidate, status: known.status, latencyMs: known.latencyMs } : candidate;
+    });
     routesApiBase = apiBase;
     emit();
-    const measured = await Promise.all(candidates.map(async (route) => {
-      const latencyMs = await measureLatency(route.origin);
-      return latencyMs === undefined
-        ? { ...route, status: 'failed' as const }
-        : { ...route, status: 'ok' as const, latencyMs };
+    // Every route is published as soon as it is measured; a dead route does
+    // not hold back the others.
+    await Promise.all(candidates.map(async ({ origin }) => {
+      const latencyMs = await measureLatency(origin);
+      if (getApiBaseUrl() !== apiBase) return;
+      routes = routes.map((route) => {
+        if (route.origin !== origin) return route;
+        return latencyMs === undefined
+          ? { ...route, status: 'failed' as const, latencyMs: undefined }
+          : { ...route, status: 'ok' as const, latencyMs };
+      });
+      emit();
     }));
     if (getApiBaseUrl() === apiBase) {
-      routes = measured;
       measuredAt = Date.now();
       writeProbeCache();
     }
@@ -333,9 +421,9 @@ function readPreference(): StreamRoutePreference {
 
 function readProbeCache(): ProbeCache | undefined {
   try {
-    const parsed = JSON.parse(window.sessionStorage.getItem(STREAM_ROUTE_PROBE_KEY) ?? 'null') as ProbeCache | null;
+    const parsed = JSON.parse(window.localStorage.getItem(STREAM_ROUTE_PROBE_KEY) ?? 'null') as ProbeCache | null;
     if (parsed?.apiBase !== getApiBaseUrl() || !Array.isArray(parsed.routes)) return undefined;
-    if (typeof parsed.measuredAt !== 'number' || !isFresh(parsed.measuredAt)) return undefined;
+    if (typeof parsed.measuredAt !== 'number' || Date.now() - parsed.measuredAt > PROBE_USABLE_MS) return undefined;
     return parsed;
   } catch {
     return undefined;
@@ -345,9 +433,23 @@ function readProbeCache(): ProbeCache | undefined {
 function writeProbeCache(): void {
   try {
     const cache: ProbeCache = { apiBase: routesApiBase, measuredAt, routes };
-    window.sessionStorage.setItem(STREAM_ROUTE_PROBE_KEY, JSON.stringify(cache));
+    window.localStorage.setItem(STREAM_ROUTE_PROBE_KEY, JSON.stringify(cache));
   } catch {
     // Without storage the next page load simply measures again.
+  }
+}
+
+function writeOrder(): void {
+  if (typeof window === 'undefined') return;
+  const apiBase = getApiBaseUrl();
+  if (!apiBase) return;
+  const value = JSON.stringify({ apiBase, origins: streamOriginOrder(routes, preference, apiBase) });
+  if (value === writtenOrder) return;
+  try {
+    window.localStorage.setItem(STREAM_ROUTE_ORDER_KEY, value);
+    writtenOrder = value;
+  } catch {
+    // Native players then play from the current address.
   }
 }
 
@@ -359,5 +461,6 @@ export function resetStreamRoutesForTests(): void {
   preference = readPreference();
   probing = false;
   inFlight = undefined;
+  writtenOrder = undefined;
   emit();
 }

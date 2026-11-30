@@ -1,4 +1,4 @@
-import { fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { act, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { MemoryRouter, Route, Routes } from 'react-router-dom';
 import { PlayerPage } from './PlayerPage';
@@ -299,4 +299,89 @@ it('fails over from an unplayable alternate route to the current address', async
   } finally {
     vi.unstubAllGlobals();
   }
+});
+
+describe('route watchdog', () => {
+  const fast = 'https://fast.example.com';
+  const current = 'http://localhost:3000';
+
+  beforeEach(() => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    // An earlier measurement lets playback start on the alternate route at once.
+    window.localStorage.setItem('tjxy.streamRoute.probe', JSON.stringify({
+      apiBase: current,
+      measuredAt: Date.now(),
+      routes: [
+        { origin: current, current: true, status: 'ok', latencyMs: 40 },
+        { origin: fast, name: 'Fast', current: false, status: 'ok', latencyMs: 1 },
+      ],
+    }));
+    vi.stubGlobal('fetch', vi.fn(() => Promise.resolve(new Response(
+      JSON.stringify({ Addresses: [{ Name: 'Fast', Url: fast }] }),
+      { headers: { 'Content-Type': 'application/json' } },
+    ))));
+    catalog.getItem.mockResolvedValue({ Id: 'movie-1', Name: 'Arrival', Type: 'Movie', HasMediaSources: true });
+    playback.getPlaybackInfo.mockResolvedValue({
+      PlaySessionId: 'session-1',
+      MediaSources: [{
+        Id: 'source-1080',
+        Container: 'mp4',
+        IsDefault: true,
+        SupportsDirectPlay: true,
+        DirectStreamUrl: '/Videos/movie-1/stream',
+        MediaStreams: [{ Type: 'Video', Codec: 'h264' }],
+      }],
+    });
+    playback.issuePlaybackTicket.mockResolvedValue({ Id: 'ticket-1080', StreamUrl: '/stream/1080' });
+  });
+
+  afterEach(() => {
+    vi.useRealTimers();
+    vi.unstubAllGlobals();
+  });
+
+  async function startOnFastRoute() {
+    renderPlayer();
+    const video = await screen.findByLabelText('Playing Arrival');
+    expect(video).toHaveAttribute('src', `${fast}/stream/1080`);
+    return video;
+  }
+
+  it('leaves an alternate route that never starts and stays on the current address', async () => {
+    await startOnFastRoute();
+    act(() => { vi.advanceTimersByTime(6000); });
+    await waitFor(() => {
+      expect(screen.getByLabelText('Playing Arrival')).toHaveAttribute('src', `${current}/stream/1080`);
+    });
+
+    // The current address is the last resort and is never timed out.
+    act(() => { vi.advanceTimersByTime(30_000); });
+    expect(screen.getByLabelText('Playing Arrival')).toHaveAttribute('src', `${current}/stream/1080`);
+    expect(screen.queryByText('Source error')).not.toBeInTheDocument();
+  });
+
+  it('leaves an alternate route that keeps buffering after it started', async () => {
+    const video = await startOnFastRoute();
+    Object.defineProperty(video, 'play', { configurable: true, value: vi.fn(() => Promise.resolve()) });
+    fireEvent.canPlay(video);
+    act(() => { vi.advanceTimersByTime(8000); });
+    expect(video).toHaveAttribute('src', `${fast}/stream/1080`);
+
+    fireEvent.waiting(video);
+    act(() => { vi.advanceTimersByTime(9000); });
+    fireEvent.waiting(video);
+    expect(video).toHaveAttribute('src', `${fast}/stream/1080`);
+    act(() => { vi.advanceTimersByTime(1000); });
+    await waitFor(() => {
+      expect(screen.getByLabelText('Playing Arrival')).toHaveAttribute('src', `${current}/stream/1080`);
+    });
+  });
+
+  it('keeps a manually chosen route', async () => {
+    window.localStorage.setItem('tjxy.streamRoute.preference', JSON.stringify({ mode: 'manual', origin: fast }));
+    resetStreamRoutesForTests();
+    await startOnFastRoute();
+    act(() => { vi.advanceTimersByTime(20_000); });
+    expect(screen.getByLabelText('Playing Arrival')).toHaveAttribute('src', `${fast}/stream/1080`);
+  });
 });

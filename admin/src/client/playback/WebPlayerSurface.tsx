@@ -11,7 +11,9 @@ interface WebPlayerSurfaceProps {
   onLoadedMetadata: () => void;
   onPause: () => void;
   onPlay: () => void;
+  onPlaying?: () => void;
   onTimeUpdate: () => void;
+  onWaiting?: () => void;
 }
 
 export function WebPlayerSurface({
@@ -25,7 +27,9 @@ export function WebPlayerSurface({
   onLoadedMetadata,
   onPause,
   onPlay,
+  onPlaying,
   onTimeUpdate,
+  onWaiting,
 }: WebPlayerSurfaceProps) {
   return (
     <video
@@ -39,7 +43,9 @@ export function WebPlayerSurface({
       onLoadedMetadata={onLoadedMetadata}
       onPause={onPause}
       onPlay={onPlay}
+      onPlaying={onPlaying}
       onTimeUpdate={onTimeUpdate}
+      onWaiting={onWaiting}
       playsInline
       ref={videoRef}
       src={src}
