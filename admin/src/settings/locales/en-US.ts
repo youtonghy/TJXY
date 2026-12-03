@@ -10,6 +10,7 @@ const enUS: Record<string, string> = {
   'admin.navigation.clientReleases': 'Client releases',
   'admin.navigation.close': 'Close navigation',
   'admin.navigation.dashboard': 'Dashboard',
+  'admin.navigation.downloads': 'Downloads',
   'admin.navigation.googleDrive': 'Google Drive',
   'admin.navigation.libraries': 'Libraries',
   'admin.navigation.logs': 'Logs',

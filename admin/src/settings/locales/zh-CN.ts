@@ -45,6 +45,7 @@ const zhCN: Record<string, string> = {
   'admin.navigation.clientReleases': '客户端版本',
   'admin.navigation.close': '关闭导航',
   'admin.navigation.dashboard': '仪表盘',
+  'admin.navigation.downloads': '下载',
   'admin.navigation.googleDrive': 'Google Drive',
   'admin.navigation.libraries': '媒体库',
   'admin.navigation.logs': '日志',

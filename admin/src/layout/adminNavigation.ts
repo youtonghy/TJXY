@@ -2,6 +2,7 @@ import {
   Cloud,
   DatabaseZap,
   FolderKanban,
+  HardDriveDownload,
   ListTodo,
   Logs,
   LayoutDashboard,
@@ -41,6 +42,7 @@ export const adminNavigation: readonly AdminNavigationGroup[] = [
     labelKey: 'admin.navigation.operations',
     items: [
       { labelKey: 'admin.navigation.tasks', to: '/admin/tasks', icon: ListTodo },
+      { labelKey: 'admin.navigation.downloads', to: '/admin/downloads', icon: HardDriveDownload },
       { labelKey: 'admin.navigation.logs', to: '/admin/logs', icon: Logs },
     ],
   },

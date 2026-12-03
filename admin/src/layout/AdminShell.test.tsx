@@ -33,6 +33,7 @@ describe('AdminShell', () => {
       'Announcements',
       'Client releases',
       'Tasks',
+      'Downloads',
       'Logs',
       'Google Drive',
       'OneDrive',
