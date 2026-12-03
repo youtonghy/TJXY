@@ -1,6 +1,6 @@
 import { apiRequest } from '../api/httpClient';
 import { clientRequest } from '../client/api/clientApi';
-import { checkClientUpdate, listClientReleases, uploadClientRelease } from './clientReleaseApi';
+import { checkClientUpdate, createClientDownloadLink, listAvailableClientReleases, listClientReleases, uploadClientRelease } from './clientReleaseApi';
 import { guessTarget } from './releaseFormat';
 
 vi.mock('../api/httpClient', async (importOriginal) => {
@@ -25,6 +25,7 @@ const row = {
   Sha256: 'a'.repeat(64),
   Notes: '',
   IsLatest: true,
+  Source: 'upload',
   CreatedAt: '2026-10-22T01:00:00Z',
   DownloadPath: `/ClientUpdates/${id}/Download`,
 };
@@ -65,4 +66,18 @@ it('guesses the release target from conventional artifact names', () => {
   expect(guessTarget('TJXY-1.2.0-setup-arm64.dmg')).toEqual({ platform: 'macos', arch: 'arm64', version: '1.2.0' });
   expect(guessTarget('TJXY-0.3.1.apk')).toEqual({ platform: 'android', arch: 'universal', version: '0.3.1' });
   expect(guessTarget('notes.txt')).toEqual({});
+});
+
+it('lists available packages and accepts only ticket links for the requested release', async () => {
+  clientRequestMock.mockResolvedValueOnce({ Items: [{ ...row, Source: 'repository' }] });
+  await expect(listAvailableClientReleases()).resolves.toMatchObject([{ id, source: 'repository' }]);
+  expect(clientRequestMock).toHaveBeenCalledWith('/ClientUpdates/Available', {});
+
+  const url = `/ClientUpdates/${id}/Download?Ticket=${'f'.repeat(64)}`;
+  clientRequestMock.mockResolvedValueOnce({ Url: url, ExpiresInSeconds: 300 });
+  await expect(createClientDownloadLink(id)).resolves.toEqual({ url, expiresInSeconds: 300 });
+  expect(clientRequestMock).toHaveBeenLastCalledWith(`/ClientUpdates/${id}/DownloadLink`, { method: 'POST' });
+
+  clientRequestMock.mockResolvedValueOnce({ Url: 'https://elsewhere.example/file', ExpiresInSeconds: 300 });
+  await expect(createClientDownloadLink(id)).rejects.toMatchObject({ category: 'invalid-response' });
 });

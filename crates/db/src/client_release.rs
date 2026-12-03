@@ -90,6 +90,45 @@ impl ClientArch {
     }
 }
 
+/// Where a release package came from.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ClientReleaseSource {
+    /// Uploaded by an administrator.
+    Upload,
+    /// Downloaded from the configured release repository.
+    Repository,
+}
+
+impl ClientReleaseSource {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Upload => "upload",
+            Self::Repository => "repository",
+        }
+    }
+
+    /// Parses the wire and storage name of a source.
+    #[must_use]
+    pub fn parse(value: &str) -> Option<Self> {
+        match value {
+            "upload" => Some(Self::Upload),
+            "repository" => Some(Self::Repository),
+            _ => None,
+        }
+    }
+}
+
+/// How creating a release moves the latest pointer of its platform and architecture.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum LatestMarking {
+    Keep,
+    Mark,
+    /// Mark only when no release is latest or the new version has higher precedence, so automatic
+    /// imports never undo an administrator's rollback to an older version.
+    IfNewer,
+}
+
 /// A `SemVer` 2.0 version (`MAJOR.MINOR.PATCH[-PRERELEASE][+BUILD]`) compared by precedence, so
 /// build metadata does not affect equality.
 #[derive(Clone, Debug)]
@@ -250,7 +289,9 @@ pub struct ClientReleaseInput {
     sha256: String,
     notes: String,
     created_by: Option<UserId>,
-    mark_latest: bool,
+    latest: LatestMarking,
+    source: ClientReleaseSource,
+    source_asset_id: Option<i64>,
 }
 
 impl ClientReleaseInput {
@@ -278,7 +319,9 @@ impl ClientReleaseInput {
             sha256: sha256.into(),
             notes: String::new(),
             created_by: None,
-            mark_latest: false,
+            latest: LatestMarking::Keep,
+            source: ClientReleaseSource::Upload,
+            source_asset_id: None,
         }
     }
 
@@ -296,7 +339,25 @@ impl ClientReleaseInput {
 
     #[must_use]
     pub const fn marked_latest(mut self, mark_latest: bool) -> Self {
-        self.mark_latest = mark_latest;
+        self.latest = if mark_latest {
+            LatestMarking::Mark
+        } else {
+            LatestMarking::Keep
+        };
+        self
+    }
+
+    #[must_use]
+    pub const fn with_latest(mut self, latest: LatestMarking) -> Self {
+        self.latest = latest;
+        self
+    }
+
+    /// Records the package as imported from repository asset `asset_id`.
+    #[must_use]
+    pub const fn from_repository(mut self, asset_id: i64) -> Self {
+        self.source = ClientReleaseSource::Repository;
+        self.source_asset_id = Some(asset_id);
         self
     }
 }
@@ -313,6 +374,7 @@ pub struct ClientReleaseRecord {
     sha256: String,
     notes: String,
     is_latest: bool,
+    source: ClientReleaseSource,
     created_at: DateTime<Utc>,
 }
 
@@ -366,6 +428,11 @@ impl ClientReleaseRecord {
     #[must_use]
     pub const fn is_latest(&self) -> bool {
         self.is_latest
+    }
+
+    #[must_use]
+    pub const fn source(&self) -> ClientReleaseSource {
+        self.source
     }
 
     #[must_use]
@@ -472,6 +539,46 @@ impl<'connection> ClientReleaseRepository<'connection> {
             .cloned())
     }
 
+    /// Lists the latest release of every platform and architecture.
+    ///
+    /// # Errors
+    ///
+    /// Returns a stored-value error for malformed persisted data or a database error when the
+    /// query fails.
+    pub async fn list_latest(
+        &self,
+    ) -> Result<Vec<ClientReleaseRecord>, ClientReleaseRepositoryError> {
+        let mut query = select_releases();
+        query
+            .and_where(Expr::col(Alias::new("is_latest")).eq(true))
+            .order_by(Alias::new("platform"), Order::Asc)
+            .order_by(Alias::new("arch"), Order::Asc);
+        let rows = self
+            .database
+            .query_all(self.database.get_database_backend().build(&query))
+            .await?;
+        rows.iter().map(record_from_row).collect()
+    }
+
+    /// Deletes repository imports of `platform`/`arch` beyond the `keep` newest versions, never
+    /// touching uploads or the latest release. Returns the deleted records so the caller can
+    /// remove their files.
+    ///
+    /// # Errors
+    ///
+    /// Returns a stored-value error for malformed persisted data or a database error when the
+    /// transaction fails.
+    pub async fn prune_repository_imports(
+        &self,
+        platform: ClientPlatform,
+        arch: ClientArch,
+        keep: usize,
+    ) -> Result<Vec<ClientReleaseRecord>, ClientReleaseRepositoryError> {
+        let transaction = self.database.begin().await?;
+        let result = prune_on(&transaction, platform, arch, keep).await;
+        finish(transaction, result).await
+    }
+
     /// Makes a release the latest of its platform and architecture, replacing the previous one.
     ///
     /// # Errors
@@ -534,7 +641,14 @@ async fn create_on(
     transaction: &DatabaseTransaction,
     input: &ClientReleaseInput,
 ) -> Result<ClientReleaseRecord, ClientReleaseRepositoryError> {
-    if input.mark_latest {
+    let mark_latest = match input.latest {
+        LatestMarking::Keep => false,
+        LatestMarking::Mark => true,
+        LatestMarking::IfNewer => current_latest_on(transaction, input.platform, input.arch)
+            .await?
+            .is_none_or(|current| input.version > current.version),
+    };
+    if mark_latest {
         clear_latest_on(transaction, input.platform, input.arch).await?;
     }
     let size_bytes =
@@ -552,6 +666,8 @@ async fn create_on(
             Alias::new("sha256"),
             Alias::new("notes"),
             Alias::new("is_latest"),
+            Alias::new("source"),
+            Alias::new("source_asset_id"),
             Alias::new("created_by"),
             Alias::new("created_at"),
         ])
@@ -565,7 +681,9 @@ async fn create_on(
             size_bytes.into(),
             input.sha256.clone().into(),
             input.notes.clone().into(),
-            input.mark_latest.into(),
+            mark_latest.into(),
+            input.source.as_str().into(),
+            input.source_asset_id.into(),
             input.created_by.map(UserId::as_uuid).into(),
             Utc::now().into(),
         ])
@@ -606,6 +724,59 @@ async fn mark_latest_on(
         is_latest: true,
         ..record
     })
+}
+
+async fn current_latest_on(
+    transaction: &DatabaseTransaction,
+    platform: ClientPlatform,
+    arch: ClientArch,
+) -> Result<Option<ClientReleaseRecord>, ClientReleaseRepositoryError> {
+    let mut query = select_releases();
+    query
+        .and_where(Expr::col(Alias::new("platform")).eq(platform.as_str()))
+        .and_where(Expr::col(Alias::new("arch")).eq(arch.as_str()))
+        .and_where(Expr::col(Alias::new("is_latest")).eq(true));
+    let row = transaction
+        .query_one(transaction.get_database_backend().build(&query))
+        .await?;
+    row.map(|value| record_from_row(&value)).transpose()
+}
+
+async fn prune_on(
+    transaction: &DatabaseTransaction,
+    platform: ClientPlatform,
+    arch: ClientArch,
+    keep: usize,
+) -> Result<Vec<ClientReleaseRecord>, ClientReleaseRepositoryError> {
+    let mut query = select_releases();
+    query
+        .and_where(Expr::col(Alias::new("platform")).eq(platform.as_str()))
+        .and_where(Expr::col(Alias::new("arch")).eq(arch.as_str()))
+        .and_where(Expr::col(Alias::new("source")).eq(ClientReleaseSource::Repository.as_str()));
+    let rows = transaction
+        .query_all(transaction.get_database_backend().build(&query))
+        .await?;
+    let mut imports = rows
+        .iter()
+        .map(record_from_row)
+        .collect::<Result<Vec<_>, _>>()?;
+    imports.sort_by(|left, right| right.version.cmp(&left.version));
+    let stale = imports
+        .into_iter()
+        .skip(keep)
+        .filter(|record| !record.is_latest)
+        .collect::<Vec<_>>();
+    if stale.is_empty() {
+        return Ok(stale);
+    }
+    let statement = Query::delete()
+        .from_table(Alias::new("client_releases"))
+        .and_where(Expr::col(Alias::new("id")).is_in(stale.iter().map(|record| record.id)))
+        .to_owned();
+    transaction
+        .execute(transaction.get_database_backend().build(&statement))
+        .await?;
+    Ok(stale)
 }
 
 async fn clear_latest_on(
@@ -656,6 +827,7 @@ fn select_releases() -> SelectStatement {
             Alias::new("sha256"),
             Alias::new("notes"),
             Alias::new("is_latest"),
+            Alias::new("source"),
             Alias::new("created_at"),
         ])
         .from(Alias::new("client_releases"))
@@ -690,6 +862,8 @@ fn record_from_row(row: &QueryResult) -> Result<ClientReleaseRecord, ClientRelea
         sha256: row.try_get("", "sha256")?,
         notes: row.try_get("", "notes")?,
         is_latest: row.try_get("", "is_latest")?,
+        source: ClientReleaseSource::parse(&row.try_get::<String>("", "source")?)
+            .ok_or_else(invalid)?,
         created_at: row.try_get("", "created_at")?,
     })
 }

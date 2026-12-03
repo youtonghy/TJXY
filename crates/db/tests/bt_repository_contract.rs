@@ -413,7 +413,16 @@ async fn files_keep_ids_from_download_to_completion_and_positions_follow_them() 
 async fn management_migration_rolls_back_to_the_bt_space_schema() {
     use sea_orm_migration::SchemaManager;
     let database = database().await;
-    Migrator::down(&database, Some(1)).await.unwrap();
+    // Roll back the management migration and everything added after it.
+    let steps = Migrator::migrations()
+        .iter()
+        .rev()
+        .position(|migration| migration.name() == "m20261204_000091_bt_management")
+        .unwrap()
+        + 1;
+    Migrator::down(&database, Some(u32::try_from(steps).unwrap()))
+        .await
+        .unwrap();
     let schema = SchemaManager::new(&database);
     assert!(schema.has_table("bt_torrents").await.unwrap());
     assert!(

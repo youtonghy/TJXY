@@ -558,6 +558,7 @@ pub async fn initialize(mut options: StartupOptions) -> Result<AppState, Initial
     let metadata_settings_cipher = options.credential_cipher.clone();
     let ai_settings_cipher = options.credential_cipher.clone();
     let downloads_cipher = options.credential_cipher.clone();
+    let client_releases_cipher = options.credential_cipher.clone();
     let tmdb_provider = Arc::clone(&options.tmdb_provider);
     let tmdb_environment_fallback = options.tmdb_environment_fallback.clone();
     let tmdb_provider_factory = Arc::clone(&options.tmdb_provider_factory);
@@ -919,7 +920,12 @@ pub async fn initialize(mut options: StartupOptions) -> Result<AppState, Initial
     .with_metadata_settings_admin(metadata_settings_admin)
     .with_local_metadata_admin(local_metadata_admin)
     .with_system_settings_assets(database.clone(), branding_assets_dir)
-    .with_client_releases(database.clone(), options.assets_dir.join("client-releases"))
+    .with_client_releases_config(
+        database.clone(),
+        options.assets_dir.join("client-releases"),
+        client_releases_cipher,
+        crate::ClientReleaseSyncOptions::default(),
+    )
     .with_logging_runtime(options.logging_runtime)
     .with_relink_admin(relink_admin)
     .with_storage_runtime(storage_runtime)
@@ -941,6 +947,12 @@ pub async fn initialize(mut options: StartupOptions) -> Result<AppState, Initial
         .filter(|downloads| downloads.encryption_available())
     {
         crate::downloads::spawn_download_monitor(Arc::clone(downloads));
+    }
+    if let Some(client_releases) = state.client_releases.as_ref() {
+        crate::client_release_sync::spawn_scheduler(
+            Arc::clone(client_releases),
+            std::time::Duration::from_secs(6 * 60 * 60),
+        );
     }
     if let Some(browser) = filesystem_browser {
         state = state.with_filesystem_browser(browser);

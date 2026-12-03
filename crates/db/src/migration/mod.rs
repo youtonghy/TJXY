@@ -89,6 +89,7 @@ mod m20261023_000088_stream_addresses;
 mod m20261203_000089_download_clients;
 mod m20261203_000090_bt_space;
 mod m20261204_000091_bt_management;
+mod m20261204_000092_client_release_repository;
 
 use std::collections::HashSet;
 
@@ -395,6 +396,7 @@ impl MigratorTrait for Migrator {
             Box::new(m20261203_000089_download_clients::Migration),
             Box::new(m20261203_000090_bt_space::Migration),
             Box::new(m20261204_000091_bt_management::Migration),
+            Box::new(m20261204_000092_client_release_repository::Migration),
         ]
     }
 }

@@ -25,7 +25,9 @@ export const CLIENT_PACKAGE_EXTENSIONS: Record<ClientPlatform, readonly string[]
 
 const MAX_NOTES_LENGTH = 8_000;
 const SEMVER = /^v?(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(-[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?(\+[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?$/u;
-const RELEASE_KEYS = ['Id', 'Platform', 'Arch', 'Version', 'FileName', 'Size', 'Sha256', 'Notes', 'IsLatest', 'CreatedAt', 'DownloadPath'];
+const RELEASE_KEYS = ['Id', 'Platform', 'Arch', 'Version', 'FileName', 'Size', 'Sha256', 'Notes', 'IsLatest', 'Source', 'CreatedAt', 'DownloadPath'];
+const RELEASE_SOURCES = ['upload', 'repository'] as const;
+export type ClientReleaseSource = typeof RELEASE_SOURCES[number];
 
 export interface ClientRelease {
   id: string;
@@ -37,8 +39,15 @@ export interface ClientRelease {
   sha256: string;
   notes: string;
   isLatest: boolean;
+  /** `repository` releases were imported from the configured release repository. */
+  source: ClientReleaseSource;
   createdAt: string;
   downloadPath: string;
+}
+
+export interface ClientDownloadLink {
+  url: string;
+  expiresInSeconds: number;
 }
 
 export interface ClientReleaseUpload {
@@ -107,6 +116,23 @@ export async function checkClientUpdate(platform: ClientPlatform, arch: ClientAr
   return { updateAvailable: value.UpdateAvailable, latest: value.Latest === null ? null : toClientRelease(value.Latest) };
 }
 
+/** Latest package of every platform and architecture, for the home page download card. */
+export async function listAvailableClientReleases(signal?: AbortSignal): Promise<ClientRelease[]> {
+  const value = await clientRequest<unknown>('/ClientUpdates/Available', signal === undefined ? {} : { signal });
+  if (!isRecord(value) || !exactKeys(value, ['Items']) || !Array.isArray(value.Items)) throw invalidResponse('available client releases');
+  return value.Items.map(toClientRelease);
+}
+
+/** Issues a short-lived link that a browser can download without the session header. */
+export async function createClientDownloadLink(id: string): Promise<ClientDownloadLink> {
+  requireUuid(id);
+  const value = await clientRequest<unknown>(`/ClientUpdates/${id}/DownloadLink`, { method: 'POST' });
+  if (!isRecord(value) || !exactKeys(value, ['Url', 'ExpiresInSeconds']) || typeof value.Url !== 'string' || !value.Url.startsWith(`/ClientUpdates/${id}/Download?Ticket=`) || !/^[0-9a-f]{64}$/u.test(value.Url.slice(value.Url.indexOf('=') + 1)) || !isNonNegativeInteger(value.ExpiresInSeconds)) {
+    throw invalidResponse('client download link');
+  }
+  return { url: value.Url, expiresInSeconds: value.ExpiresInSeconds };
+}
+
 export function isPlatform(value: unknown): value is ClientPlatform {
   return typeof value === 'string' && (CLIENT_PLATFORMS as readonly string[]).includes(value);
 }
@@ -116,10 +142,10 @@ export function isArch(value: unknown): value is ClientArch {
 }
 
 function toClientRelease(value: unknown): ClientRelease {
-  if (!isRecord(value) || !exactKeys(value, RELEASE_KEYS) || !validUuid(value.Id) || !isPlatform(value.Platform) || !isArch(value.Arch) || typeof value.Version !== 'string' || !isClientVersion(value.Version) || !validText(value.FileName, 200) || !isNonNegativeInteger(value.Size) || value.Size === 0 || typeof value.Sha256 !== 'string' || !/^[0-9a-f]{64}$/u.test(value.Sha256) || !validMultilineText(value.Notes, MAX_NOTES_LENGTH, true) || typeof value.IsLatest !== 'boolean' || !validDate(value.CreatedAt) || value.DownloadPath !== `/ClientUpdates/${value.Id}/Download`) {
+  if (!isRecord(value) || !exactKeys(value, RELEASE_KEYS) || !validUuid(value.Id) || !isPlatform(value.Platform) || !isArch(value.Arch) || typeof value.Version !== 'string' || !isClientVersion(value.Version) || !validText(value.FileName, 200) || !isNonNegativeInteger(value.Size) || value.Size === 0 || typeof value.Sha256 !== 'string' || !/^[0-9a-f]{64}$/u.test(value.Sha256) || !validMultilineText(value.Notes, MAX_NOTES_LENGTH, true) || typeof value.IsLatest !== 'boolean' || typeof value.Source !== 'string' || !(RELEASE_SOURCES as readonly string[]).includes(value.Source) || !validDate(value.CreatedAt) || value.DownloadPath !== `/ClientUpdates/${value.Id}/Download`) {
     throw invalidResponse('client release');
   }
-  return { id: value.Id, platform: value.Platform, arch: value.Arch, version: value.Version, fileName: value.FileName, size: value.Size, sha256: value.Sha256, notes: value.Notes, isLatest: value.IsLatest, createdAt: value.CreatedAt, downloadPath: value.DownloadPath };
+  return { id: value.Id, platform: value.Platform, arch: value.Arch, version: value.Version, fileName: value.FileName, size: value.Size, sha256: value.Sha256, notes: value.Notes, isLatest: value.IsLatest, source: value.Source as ClientReleaseSource, createdAt: value.CreatedAt, downloadPath: value.DownloadPath };
 }
 
 function exactKeys(value: Record<string, unknown>, keys: string[]): boolean { const actual = Object.keys(value); return actual.length === keys.length && keys.every((key) => Object.hasOwn(value, key)); }

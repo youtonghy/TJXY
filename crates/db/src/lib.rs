@@ -14,6 +14,7 @@ mod catalog_query;
 mod catalog_storage_scope;
 mod catalog_visibility;
 mod client_release;
+mod client_release_repository;
 mod dashboard;
 mod demo_catalog;
 mod device;
@@ -125,7 +126,12 @@ pub use catalog_query::{
 pub use catalog_visibility::catalog_item_visibility_condition;
 pub use client_release::{
     ClientArch, ClientPlatform, ClientReleaseInput, ClientReleaseRecord, ClientReleaseRepository,
-    ClientReleaseRepositoryError, ClientVersion, client_package_extension,
+    ClientReleaseRepositoryError, ClientReleaseSource, ClientVersion, LatestMarking,
+    client_package_extension,
+};
+pub use client_release_repository::{
+    ClientReleaseRepositoryConfig, ClientReleaseRepositoryStore, ClientReleaseRepositoryStoreError,
+    ClientReleaseSyncOutcome,
 };
 pub use dashboard::{
     DashboardLoginRecord, DashboardNowPlaying, DashboardPage, DashboardPlaybackEvent,

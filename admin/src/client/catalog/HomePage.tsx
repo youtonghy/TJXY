@@ -12,6 +12,7 @@ import {
   type MediaItem,
 } from '../api/catalogApi';
 import { MediaRow } from '../ui/MediaRow';
+import { AppDownloadCard } from '../updates/AppDownloadCard';
 import { useTranslate } from '../../settings/i18n';
 
 const HOME_LIBRARY_LIMIT = 12;
@@ -70,6 +71,8 @@ export function HomePage() {
           {tr('Pick up where you left off or explore something new.', '从上次离开的地方继续，或探索新的内容。')}
         </p>
       </div>
+
+      <AppDownloadCard />
 
       {loading ? (
         <div className="grid grid-cols-2 gap-4 sm:grid-cols-4 lg:grid-cols-6">

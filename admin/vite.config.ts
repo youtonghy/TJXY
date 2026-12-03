@@ -49,6 +49,7 @@ export default defineConfig(({ mode }) => {
         '/Audio': target,
         '/Discover': target,
         '/PlaybackTickets': target,
+        '/ClientUpdates': target,
       },
     },
   };

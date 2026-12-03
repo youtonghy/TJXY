@@ -12,6 +12,8 @@ mod auth;
 mod bounded_log;
 mod browse;
 mod client_portal;
+mod client_release_repository_admin;
+mod client_release_sync;
 mod client_releases;
 mod configuration;
 mod dashboard_admin;
@@ -93,6 +95,7 @@ pub use ai_provider::{
     AiProviderSession, AiProviderTransport, AiProviderTransportError, ProviderDnsResolver,
     ProviderMethod, ProviderResponse, SafeReqwestTransport,
 };
+pub use client_release_sync::ClientReleaseSyncOptions;
 pub use configuration::{CredentialKeyringError, parse_credential_keyring};
 pub use installation_config::{
     CompletedInstallation, DatabaseConfiguration, DatabaseTlsMode, InstallationConfigError,
@@ -287,14 +290,51 @@ impl AppState {
     /// Enables client installer distribution, storing uploaded packages in `directory`.
     #[must_use]
     pub fn with_client_releases(
-        mut self,
+        self,
         database: sea_orm::DatabaseConnection,
         directory: std::path::PathBuf,
     ) -> Self {
+        self.with_client_releases_config(
+            database,
+            directory,
+            None,
+            ClientReleaseSyncOptions::default(),
+        )
+    }
+
+    /// Enables client installer distribution and, with a credential cipher, synchronization from
+    /// a release repository configured by administrators.
+    #[must_use]
+    pub fn with_client_releases_config(
+        mut self,
+        database: sea_orm::DatabaseConnection,
+        directory: std::path::PathBuf,
+        cipher: Option<Arc<tjxy_credentials::CredentialCipher>>,
+        options: ClientReleaseSyncOptions,
+    ) -> Self {
         self.client_releases = Some(Arc::new(client_releases::ClientReleaseService::new(
-            database, directory,
+            database, directory, cipher, options,
         )));
         self
+    }
+
+    /// Runs one client release repository synchronization and waits for it. Production servers
+    /// synchronize in the background; this exists so integration tests can drive it.
+    ///
+    /// # Errors
+    ///
+    /// Returns the administrator-facing error code when the synchronization fails.
+    #[doc(hidden)]
+    pub async fn sync_client_releases_once(&self) -> Result<usize, String> {
+        match self.client_releases.as_ref() {
+            Some(service) => service
+                .sync()
+                .run_now(service)
+                .await
+                .map(|report| report.imported)
+                .map_err(|error| error.code().to_owned()),
+            None => Ok(0),
+        }
     }
 
     #[must_use]
@@ -665,6 +705,11 @@ pub fn build_router(state: AppState) -> Router {
             post(announcements::acknowledge),
         )
         .route("/ClientUpdates/Latest", get(client_releases::check))
+        .route("/ClientUpdates/Available", get(client_releases::available))
+        .route(
+            "/ClientUpdates/{id}/DownloadLink",
+            post(client_releases::download_link),
+        )
         .route(
             "/ClientUpdates/{id}/Download",
             get(client_releases::download),
@@ -943,6 +988,20 @@ pub fn build_router(state: AppState) -> Router {
         .route(
             "/Admin/ClientReleases",
             get(client_releases::admin_list).post(client_releases::admin_upload),
+        )
+        .route(
+            "/Admin/ClientReleases/Repository",
+            get(client_release_repository_admin::get)
+                .put(client_release_repository_admin::put)
+                .delete(client_release_repository_admin::delete),
+        )
+        .route(
+            "/Admin/ClientReleases/Repository/Test",
+            post(client_release_repository_admin::test),
+        )
+        .route(
+            "/Admin/ClientReleases/Repository/Sync",
+            post(client_release_repository_admin::sync),
         )
         .route(
             "/Admin/ClientReleases/{id}",

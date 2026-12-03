@@ -11,6 +11,7 @@ const api = vi.hoisted(() => ({
 }));
 
 vi.mock('../api/catalogApi', () => api);
+vi.mock('../updates/AppDownloadCard', () => ({ AppDownloadCard: () => null }));
 vi.mock('../ui/MediaImage', () => ({
   MediaImage: ({ alt }: { alt: string }) => <div aria-label={alt} role="img" />,
 }));

@@ -71,6 +71,16 @@ controlled separately by `TJXY_LEGACY_AUTH`.
   Packages are stored in `<assets dir>/client-releases` (2 GiB per upload).
   Signed-in native clients check `GET /ClientUpdates/Latest` and download
   through `GET /ClientUpdates/{id}/Download`, which supports resumable ranges.
+  Instead of uploading, administrators can enter a private GitHub (or GitHub
+  Enterprise) repository address and a read-only access token under *Repository
+  sync*. The server imports installers from the latest published release (drafts
+  and pre-releases are skipped), verifies their size and SHA-256 digest, and makes
+  a newer version the latest without overriding a newer manual upload. It checks
+  at startup, every 6 hours, and when clients check for updates (at most every 10
+  minutes), and keeps the 3 newest imports per platform and architecture. The
+  token is stored encrypted with the credential keyring and never reaches
+  clients. Signed-in browser users get a download card on the home page that
+  fetches a 5-minute link from `POST /ClientUpdates/{id}/DownloadLink`.
 - **Operational tooling:** health checks, structured rotating logs, a diagnostic
   TUI, Docker health checks, and persistent installation configuration.
 

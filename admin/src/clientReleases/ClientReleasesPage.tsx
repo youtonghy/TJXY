@@ -37,6 +37,7 @@ import {
   type ClientRelease,
 } from './clientReleaseApi';
 import { formatBytes, guessTarget } from './releaseFormat';
+import { RepositorySyncPanel } from './RepositorySyncPanel';
 
 const PLATFORM_LABELS: Record<ClientPlatform, string> = { windows: 'Windows', macos: 'macOS', linux: 'Linux', android: 'Android' };
 
@@ -74,6 +75,7 @@ export function ClientReleasesPage() {
         title={tr('Client releases', '客户端版本')}
       />
       {error && <Alert role="alert" status="danger"><Alert.Content><Alert.Title>{tr('Client releases could not be loaded', '无法加载客户端版本')}</Alert.Title><Alert.Description>{tr('Review the connection and try again.', '请检查连接后重试。')}</Alert.Description></Alert.Content><Button onPress={() => { void load(); }} size="sm" variant="tertiary">{tr('Retry', '重试')}</Button></Alert>}
+      <RepositorySyncPanel onSynced={() => { void load(); }} />
       {actionFailed && <Alert role="alert" status="danger"><Alert.Content><Alert.Title>{tr('The release could not be updated', '无法更新该版本')}</Alert.Title><Alert.Description>{tr('Reload the list and try again.', '请重新加载列表后重试。')}</Alert.Description></Alert.Content></Alert>}
       {loading && items.length === 0 ? <ReleaseSkeleton /> : items.length === 0 ? <EmptyReleases onUpload={() => { setUploading(true); }} /> : (
         <Table variant="secondary">
@@ -85,7 +87,7 @@ export function ClientReleasesPage() {
                   <Table.Cell><div className="min-w-0"><span className="block truncate font-medium tabular-nums">{item.version}</span>{item.notes.trim().length > 0 && <span className="block truncate text-xs text-muted">{item.notes}</span>}</div></Table.Cell>
                   <Table.Cell>{PLATFORM_LABELS[item.platform]} · {item.arch}</Table.Cell>
                   <Table.Cell><div className="min-w-0"><span className="block truncate">{item.fileName}</span><span className="block truncate font-mono text-xs text-muted" title={item.sha256}>{formatBytes(item.size)} · {item.sha256.slice(0, 12)}</span></div></Table.Cell>
-                  <Table.Cell>{item.isLatest ? <Chip color="success" size="sm" variant="soft">{tr('Latest', '最新版')}</Chip> : <Chip size="sm" variant="soft">{tr('Archived', '历史版本')}</Chip>}</Table.Cell>
+                  <Table.Cell><div className="flex flex-wrap gap-1">{item.isLatest ? <Chip color="success" size="sm" variant="soft">{tr('Latest', '最新版')}</Chip> : <Chip size="sm" variant="soft">{tr('Archived', '历史版本')}</Chip>}{item.source === 'repository' && <Chip size="sm" variant="soft">{tr('From repository', '来自仓库')}</Chip>}</div></Table.Cell>
                   <Table.Cell>{formatDate(item.createdAt)}</Table.Cell>
                   <Table.Cell><div className="flex items-center gap-1">
                     {!item.isLatest && <Button aria-label={`${tr('Set as latest', '设为最新版')} ${item.version}`} isIconOnly isPending={pendingId === item.id} onPress={() => { void markLatest(item); }} size="sm" variant="ghost"><Star className="size-4" /></Button>}

@@ -16,6 +16,8 @@ vi.mock('./clientReleaseApi', async (importOriginal) => {
   };
 });
 
+vi.mock('./RepositorySyncPanel', () => ({ RepositorySyncPanel: () => null }));
+
 const release: ClientRelease = {
   id: '018f17ac-4e99-7ec5-b4fd-8f15ca9f4f11',
   platform: 'windows',
@@ -26,6 +28,7 @@ const release: ClientRelease = {
   sha256: 'b'.repeat(64),
   notes: '',
   isLatest: false,
+  source: 'upload',
   createdAt: '2026-10-22T01:00:00Z',
   downloadPath: '/ClientUpdates/018f17ac-4e99-7ec5-b4fd-8f15ca9f4f11/Download',
 };

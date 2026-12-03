@@ -14,7 +14,7 @@ vi.mock('../api/apiBase', () => ({ getApiBaseUrl: () => 'https://media.example',
 const id = '018f17ac-4e99-7ec5-b4fd-8f15ca9f4f11';
 const latest = {
   id, platform: 'windows' as const, arch: 'x64' as const, version: '1.1.0', fileName: 'TJXY-1.1.0-setup-x64.exe', size: 2048,
-  sha256: 'c'.repeat(64), notes: 'Faster startup', isLatest: true, createdAt: '2026-10-22T01:00:00Z', downloadPath: `/ClientUpdates/${id}/Download`,
+  sha256: 'c'.repeat(64), notes: 'Faster startup', isLatest: true, source: 'upload' as const, createdAt: '2026-10-22T01:00:00Z', downloadPath: `/ClientUpdates/${id}/Download`,
 };
 
 afterEach(() => { delete window.tjxyUpdater; });
