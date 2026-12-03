@@ -33,6 +33,7 @@ tjxy-cache = { path = "../cache" }
 tjxy-common = { path = "../common" }
 tjxy-credentials = { path = "../credentials" }
 tjxy-db = { path = "../db" }
+tjxy-download-client = { path = "../download-client" }
 tjxy-import = { path = "../import" }
 tjxy-metadata = { path = "../metadata" }
 tjxy-storage = { path = "../storage" }

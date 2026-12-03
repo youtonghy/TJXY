@@ -86,6 +86,7 @@ mod m20261012_000085_reresolve_episode_and_season_art;
 mod m20261013_000086_reresolve_art_for_projected_library_items;
 mod m20261022_000087_client_releases;
 mod m20261023_000088_stream_addresses;
+mod m20261203_000089_download_clients;
 
 use std::collections::HashSet;
 
@@ -215,6 +216,8 @@ async fn validate_current_schema(
         "passkey_challenges",
         "cache_invalidation_state",
         "work_job_retention_queue",
+        "download_clients",
+        "download_tasks",
     ] {
         if !manager.has_table(table).await? {
             missing.push(format!("table {table}"));
@@ -372,6 +375,7 @@ impl MigratorTrait for Migrator {
             Box::new(m20261013_000086_reresolve_art_for_projected_library_items::Migration),
             Box::new(m20261022_000087_client_releases::Migration),
             Box::new(m20261023_000088_stream_addresses::Migration),
+            Box::new(m20261203_000089_download_clients::Migration),
         ]
     }
 }

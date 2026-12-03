@@ -557,6 +557,7 @@ pub async fn initialize(mut options: StartupOptions) -> Result<AppState, Initial
     let storage_admin_cipher = options.credential_cipher.clone();
     let metadata_settings_cipher = options.credential_cipher.clone();
     let ai_settings_cipher = options.credential_cipher.clone();
+    let downloads_cipher = options.credential_cipher.clone();
     let tmdb_provider = Arc::clone(&options.tmdb_provider);
     let tmdb_environment_fallback = options.tmdb_environment_fallback.clone();
     let tmdb_provider_factory = Arc::clone(&options.tmdb_provider_factory);
@@ -926,8 +927,21 @@ pub async fn initialize(mut options: StartupOptions) -> Result<AppState, Initial
     .with_trusted_proxies(options.trusted_proxies)
     .with_legacy_auth_enabled(options.legacy_auth_enabled)
     .with_legacy_query_token_enabled(options.legacy_query_token_enabled)
+    .with_downloads(
+        database.clone(),
+        downloads_cipher,
+        Arc::new(tjxy_download_client::HttpDownloadClientFactory),
+    )
     .with_ready(true);
     state.scan_pressure = scan_pressure;
+    // Stored client passwords can only be opened with the keyring, so the monitor needs it.
+    if let Some(downloads) = state
+        .downloads
+        .as_ref()
+        .filter(|downloads| downloads.encryption_available())
+    {
+        crate::downloads::spawn_download_monitor(Arc::clone(downloads));
+    }
     if let Some(browser) = filesystem_browser {
         state = state.with_filesystem_browser(browser);
     }

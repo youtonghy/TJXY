@@ -19,6 +19,7 @@ mod device;
 mod direct_metadata;
 mod discover;
 mod display_preferences;
+mod download;
 mod filesystem_index;
 mod filesystem_path;
 mod full_scan;
@@ -135,6 +136,11 @@ pub use discover::{
     DiscoverTitlesError, DiscoverTitlesRepository, DiscoverTitlesSnapshot, DiscoveredTitle,
 };
 pub use display_preferences::{DisplayPreferencesRepository, DisplayPreferencesRepositoryError};
+pub use download::{
+    DOWNLOAD_CLIENT_CREDENTIAL_PROVIDER, DownloadClientDraft, DownloadClientRecord,
+    DownloadClientRepository, DownloadRepositoryError, DownloadTaskProgress, DownloadTaskRecord,
+    DownloadTaskRepository, DownloadTaskState, NewDownloadTask,
+};
 pub use filesystem_index::{FilesystemIndexRepository, FilesystemIndexState};
 pub use filesystem_path::{FilesystemObjectPath, FilesystemPathRepository};
 pub use full_scan::{

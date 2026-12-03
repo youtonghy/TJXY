@@ -17,6 +17,7 @@ mod configuration;
 mod dashboard_admin;
 mod device;
 mod display_preferences;
+mod downloads;
 mod filesystem_admin;
 mod filesystem_read;
 mod image;
@@ -117,6 +118,8 @@ pub use system_settings::RestartController;
 
 /// Login bodies carry a username, password, and flag; 16 KiB is generous.
 const AUTH_BODY_LIMIT_BYTES: usize = 16 * 1024;
+/// A base64-encoded `.torrent` file of up to 2 MiB plus the surrounding JSON.
+const DOWNLOAD_TASK_BODY_LIMIT_BYTES: usize = 3 * 1024 * 1024;
 /// `WebAuthn` assertions are larger than password logins but still small.
 const PASSKEY_BODY_LIMIT_BYTES: usize = 64 * 1024;
 const JELLYFIN_API_COMPAT_VERSION: &str = "10.11.11";
@@ -195,6 +198,7 @@ pub struct AppState {
     media_collections: Option<Arc<MediaCollectionService>>,
     playstate: Option<Arc<PlaystateService>>,
     tasks: Option<Arc<TaskService>>,
+    downloads: Option<Arc<downloads::DownloadService>>,
     user_data: Option<Arc<UserDataService>>,
     storage_admin: Option<Arc<storage_admin::StorageAdminService>>,
     import_admin: Option<Arc<import_admin::ImportAdminService>>,
@@ -240,6 +244,7 @@ impl AppState {
             media_collections: None,
             playstate: None,
             tasks: None,
+            downloads: None,
             user_data: None,
             storage_admin: None,
             import_admin: None,
@@ -428,6 +433,35 @@ impl AppState {
     pub fn with_tasks(mut self, tasks: Arc<TaskService>) -> Self {
         self.tasks = Some(tasks);
         self
+    }
+
+    /// Enables download client administration. Without a cipher the endpoints report that
+    /// encryption is unavailable and refuse to store credentials.
+    #[must_use]
+    pub fn with_downloads(
+        mut self,
+        database: sea_orm::DatabaseConnection,
+        cipher: Option<Arc<tjxy_credentials::CredentialCipher>>,
+        factory: Arc<dyn tjxy_download_client::DownloadClientFactory>,
+    ) -> Self {
+        self.downloads = Some(Arc::new(downloads::DownloadService::new(
+            database, cipher, factory,
+        )));
+        self
+    }
+
+    /// Runs one download monitor pass immediately. Production servers poll in the background;
+    /// this exists so integration tests can drive the monitor deterministically.
+    ///
+    /// # Errors
+    ///
+    /// Returns a description when download state cannot be read or written.
+    #[doc(hidden)]
+    pub async fn poll_downloads_once(&self) -> Result<(), String> {
+        match self.downloads.as_ref() {
+            Some(service) => service.poll_once().await.map_err(|error| error.to_string()),
+            None => Ok(()),
+        }
     }
 
     #[must_use]
@@ -832,6 +866,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/Library/Refresh", post(task::refresh_library))
         .merge(admin_task_routes())
         .merge(admin_filesystem_routes())
+        .merge(admin_download_routes())
         .merge(admin_storage_routes())
         .merge(admin_source_routes())
         .route("/Admin/Imports/Emby", post(import_admin::create_emby))
@@ -1190,6 +1225,32 @@ fn library_routes() -> Router<AppState> {
         .route(
             "/Library/VirtualFolders/Paths",
             post(library::attach_virtual_folder_path).delete(library::detach_virtual_folder_path),
+        )
+}
+
+fn admin_download_routes() -> Router<AppState> {
+    Router::new()
+        .route(
+            "/Admin/Downloads/Clients",
+            get(downloads::list_clients).post(downloads::create_client),
+        )
+        .route(
+            "/Admin/Downloads/Clients/Test",
+            post(downloads::test_client),
+        )
+        .route(
+            "/Admin/Downloads/Clients/{id}",
+            axum::routing::put(downloads::update_client).delete(downloads::delete_client),
+        )
+        .route(
+            "/Admin/Downloads/Tasks",
+            get(downloads::list_tasks)
+                .post(downloads::add_task)
+                .layer(DefaultBodyLimit::max(DOWNLOAD_TASK_BODY_LIMIT_BYTES)),
+        )
+        .route(
+            "/Admin/Downloads/Tasks/{id}",
+            axum::routing::delete(downloads::delete_task),
         )
 }
 
