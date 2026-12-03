@@ -10,7 +10,7 @@ use url::Url;
 
 use crate::{
     AddOutcome, DownloadClient, DownloadClientConfig, DownloadClientError, IdentifiedTorrent,
-    InfoHash, TorrentSource, TorrentStatus,
+    InfoHash, TorrentContent, TorrentFileProgress, TorrentSource, TorrentStatus, TransferLimits,
     http::{Multipart, bounded_body, transport_error},
     validate_save_path,
 };
@@ -32,6 +32,10 @@ const UNSETTLED_STATES: [&str; 9] = [
     "missingFiles",
     "error",
 ];
+/// Stopped states; qBittorrent 5 renamed `paused*` to `stopped*`.
+const PAUSED_STATES: [&str; 4] = ["pausedDL", "pausedUP", "stoppedDL", "stoppedUP"];
+/// `torrents/pieceStates` value for a downloaded piece.
+const PIECE_DOWNLOADED: u8 = 2;
 
 pub(crate) struct QBittorrentClient {
     http: Client,
@@ -125,6 +129,59 @@ impl QBittorrentClient {
     }
 }
 
+impl QBittorrentClient {
+    /// Posts `hashes=<hash>` plus extra fields; `Ok(None)` when the endpoint does not exist.
+    async fn post_hash(
+        &self,
+        path: &str,
+        hash: InfoHash,
+        extra: &[(&str, String)],
+    ) -> Result<Option<Vec<u8>>, DownloadClientError> {
+        let url = self.url(path)?;
+        let mut fields = vec![("hashes", hash.to_hex())];
+        fields.extend(extra.iter().map(|(key, value)| (*key, value.clone())));
+        let (status, body) = self
+            .send(|| Ok(self.http.post(url.clone()).form(&fields)))
+            .await?;
+        if status == StatusCode::NOT_FOUND {
+            return Ok(None);
+        }
+        if status.is_success() {
+            Ok(Some(body))
+        } else {
+            Err(DownloadClientError::InvalidResponse)
+        }
+    }
+
+    /// Gets `path?hash=<hash>`; `Ok(None)` when the torrent is unknown.
+    async fn get_hash(
+        &self,
+        path: &str,
+        hash: InfoHash,
+    ) -> Result<Option<Vec<u8>>, DownloadClientError> {
+        let mut url = self.url(path)?;
+        url.query_pairs_mut().append_pair("hash", &hash.to_hex());
+        let (status, body) = self.send(|| Ok(self.http.get(url.clone()))).await?;
+        match status {
+            StatusCode::NOT_FOUND | StatusCode::CONFLICT => Ok(None),
+            status if status.is_success() => Ok(Some(body)),
+            _ => Err(DownloadClientError::InvalidResponse),
+        }
+    }
+
+    async fn info(&self, hash: InfoHash) -> Result<Option<TorrentInfo>, DownloadClientError> {
+        let mut url = self.url("api/v2/torrents/info")?;
+        url.query_pairs_mut().append_pair("hashes", &hash.to_hex());
+        let (status, body) = self.send(|| Ok(self.http.get(url.clone()))).await?;
+        if !status.is_success() {
+            return Err(DownloadClientError::InvalidResponse);
+        }
+        let mut torrents: Vec<TorrentInfo> =
+            serde_json::from_slice(&body).map_err(|_| DownloadClientError::InvalidResponse)?;
+        Ok(torrents.pop())
+    }
+}
+
 #[derive(Deserialize)]
 struct TorrentInfo {
     hash: String,
@@ -142,6 +199,33 @@ struct TorrentInfo {
     state: String,
     #[serde(default)]
     save_path: String,
+    #[serde(default)]
+    upspeed: i64,
+    #[serde(default)]
+    downloaded: i64,
+    #[serde(default)]
+    uploaded: i64,
+    #[serde(default)]
+    seq_dl: bool,
+    #[serde(default)]
+    f_l_piece_prio: bool,
+}
+
+#[derive(Deserialize)]
+struct Properties {
+    #[serde(default)]
+    piece_size: i64,
+}
+
+#[derive(Deserialize)]
+struct FileInfo {
+    name: String,
+    #[serde(default)]
+    size: u64,
+    #[serde(default)]
+    progress: f64,
+    #[serde(default)]
+    piece_range: Vec<u64>,
 }
 
 impl TryFrom<TorrentInfo> for TorrentStatus {
@@ -162,6 +246,10 @@ impl TryFrom<TorrentInfo> for TorrentStatus {
                 && value.progress >= 1.0
                 && !unsettled,
             errored: matches!(value.state.as_str(), "error" | "missingFiles"),
+            upload_rate: u64::try_from(value.upspeed).unwrap_or(0),
+            downloaded_total: u64::try_from(value.downloaded).unwrap_or(0),
+            uploaded_total: u64::try_from(value.uploaded).unwrap_or(0),
+            paused: PAUSED_STATES.contains(&value.state.as_str()),
             client_state: value.state,
         })
     }
@@ -275,5 +363,117 @@ impl DownloadClient for QBittorrentClient {
         } else {
             Err(DownloadClientError::InvalidResponse)
         }
+    }
+    async fn set_paused(&self, hash: InfoHash, paused: bool) -> Result<(), DownloadClientError> {
+        // qBittorrent 5 renamed pause/resume to stop/start; 4.x answers 404 for the new names.
+        let (current, legacy) = if paused {
+            ("api/v2/torrents/stop", "api/v2/torrents/pause")
+        } else {
+            ("api/v2/torrents/start", "api/v2/torrents/resume")
+        };
+        if self.post_hash(current, hash, &[]).await?.is_some() {
+            return Ok(());
+        }
+        self.post_hash(legacy, hash, &[])
+            .await?
+            .map(|_| ())
+            .ok_or(DownloadClientError::InvalidResponse)
+    }
+
+    async fn set_limits(
+        &self,
+        hash: InfoHash,
+        limits: TransferLimits,
+    ) -> Result<(), DownloadClientError> {
+        for (path, limit) in [
+            ("api/v2/torrents/setDownloadLimit", limits.download),
+            ("api/v2/torrents/setUploadLimit", limits.upload),
+        ] {
+            // 0 means unlimited for qBittorrent.
+            let limit = limit.map_or(0, |limit| limit.max(1));
+            self.post_hash(path, hash, &[("limit", limit.to_string())])
+                .await?
+                .ok_or(DownloadClientError::InvalidResponse)?;
+        }
+        Ok(())
+    }
+
+    async fn content(&self, hash: InfoHash) -> Result<Option<TorrentContent>, DownloadClientError> {
+        let Some(properties) = self.get_hash("api/v2/torrents/properties", hash).await? else {
+            return Ok(None);
+        };
+        let properties: Properties = serde_json::from_slice(&properties)
+            .map_err(|_| DownloadClientError::InvalidResponse)?;
+        let Ok(piece_size) = u64::try_from(properties.piece_size) else {
+            return Ok(None);
+        };
+        if piece_size == 0 {
+            return Ok(None);
+        }
+        let Some(files) = self.get_hash("api/v2/torrents/files", hash).await? else {
+            return Ok(None);
+        };
+        let files: Vec<FileInfo> =
+            serde_json::from_slice(&files).map_err(|_| DownloadClientError::InvalidResponse)?;
+        let Some(pieces) = self.get_hash("api/v2/torrents/pieceStates", hash).await? else {
+            return Ok(None);
+        };
+        let pieces: Vec<u8> =
+            serde_json::from_slice(&pieces).map_err(|_| DownloadClientError::InvalidResponse)?;
+        if files.is_empty() || pieces.is_empty() {
+            return Ok(None);
+        }
+        let files = files
+            .into_iter()
+            .map(|file| {
+                #[allow(
+                    clippy::cast_possible_truncation,
+                    clippy::cast_sign_loss,
+                    clippy::cast_precision_loss
+                )]
+                let completed = (file.progress.clamp(0.0, 1.0) * file.size as f64) as u64;
+                Ok(TorrentFileProgress {
+                    first_piece: *file
+                        .piece_range
+                        .first()
+                        .ok_or(DownloadClientError::InvalidResponse)?,
+                    // Pad files are hidden from this list, so offsets cannot be summed safely.
+                    offset: None,
+                    completed: completed.min(file.size),
+                    size: file.size,
+                    path: file.name,
+                })
+            })
+            .collect::<Result<Vec<_>, DownloadClientError>>()?;
+        Ok(Some(TorrentContent {
+            piece_size,
+            pieces: pieces
+                .into_iter()
+                .map(|state| state == PIECE_DOWNLOADED)
+                .collect(),
+            files,
+        }))
+    }
+
+    async fn set_sequential(
+        &self,
+        hash: InfoHash,
+        enabled: bool,
+    ) -> Result<bool, DownloadClientError> {
+        let Some(info) = self.info(hash).await? else {
+            return Err(DownloadClientError::InvalidResponse);
+        };
+        // Both endpoints toggle, so only call them when the current value differs.
+        if info.seq_dl != enabled {
+            self.post_hash("api/v2/torrents/toggleSequentialDownload", hash, &[])
+                .await?
+                .ok_or(DownloadClientError::InvalidResponse)?;
+        }
+        if info.f_l_piece_prio != enabled {
+            self.post_hash("api/v2/torrents/toggleFirstLastPiecePrio", hash, &[])
+                .await?
+                .ok_or(DownloadClientError::InvalidResponse)?;
+        }
+        Ok(true)
     }
 }

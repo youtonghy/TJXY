@@ -105,6 +105,16 @@ pub(crate) enum DownloadServiceError {
     BtRootOutsideMapping,
     #[error("the BT file could not be opened")]
     BtFileUnavailable,
+    #[error("the torrent would exceed the user's storage quota")]
+    BtQuotaExceeded,
+    #[error("the user is already downloading as many torrents as allowed")]
+    BtTooManyActive,
+    #[error("the requested part of the file is not downloaded yet")]
+    BtNotYetAvailable,
+    #[error("TJXY may not delete inside the BT folder")]
+    BtNoPermission,
+    #[error("the folder belongs to a tracked torrent")]
+    BtNotOrphan,
     #[error(transparent)]
     BtRepository(#[from] tjxy_db::BtRepositoryError),
 }
@@ -139,6 +149,7 @@ pub(crate) struct DownloadService {
     cipher: Option<Arc<CredentialCipher>>,
     factory: Arc<dyn DownloadClientFactory>,
     sessions: Mutex<SessionCache>,
+    bt_runtime: bt::BtRuntime,
 }
 
 /// Logged-in clients keyed by client id, valid for the stored revision only.
@@ -160,6 +171,7 @@ impl DownloadService {
             cipher,
             factory,
             sessions: Mutex::new(HashMap::new()),
+            bt_runtime: bt::BtRuntime::default(),
         }
     }
 
@@ -1186,8 +1198,13 @@ fn error_response(error: &DownloadServiceError) -> Response {
             StatusCode::BAD_REQUEST
         }
         DownloadServiceError::NotFound => StatusCode::NOT_FOUND,
-        DownloadServiceError::BtAccessDenied => StatusCode::FORBIDDEN,
+        DownloadServiceError::BtAccessDenied | DownloadServiceError::BtNoPermission => {
+            StatusCode::FORBIDDEN
+        }
         DownloadServiceError::BtNotConfigured
+        | DownloadServiceError::BtQuotaExceeded
+        | DownloadServiceError::BtTooManyActive
+        | DownloadServiceError::BtNotOrphan
         | DownloadServiceError::BtTorrentRemoving
         | DownloadServiceError::BtInLibrary
         | DownloadServiceError::BtRepository(
@@ -1207,13 +1224,16 @@ fn error_response(error: &DownloadServiceError) -> Response {
             DownloadClientError::AuthenticationFailed | DownloadClientError::Rejected,
         ) => StatusCode::UNPROCESSABLE_ENTITY,
         DownloadServiceError::Client(
-            DownloadClientError::Unreachable | DownloadClientError::InvalidResponse,
+            DownloadClientError::Unreachable
+            | DownloadClientError::InvalidResponse
+            | DownloadClientError::Unsupported,
         ) => StatusCode::BAD_GATEWAY,
         DownloadServiceError::CipherUnavailable
         | DownloadServiceError::Client(DownloadClientError::Setup)
         | DownloadServiceError::Credential(_)
         | DownloadServiceError::Library(_)
         | DownloadServiceError::BtFileUnavailable
+        | DownloadServiceError::BtNotYetAvailable
         | DownloadServiceError::BtRepository(_)
         | DownloadServiceError::Repository(_) => StatusCode::SERVICE_UNAVAILABLE,
     };

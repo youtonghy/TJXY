@@ -20,7 +20,7 @@ use tjxy_credentials::{CredentialCipher, CredentialKey};
 use tjxy_db::{FilesystemRootDraft, LibraryPolicyUpdate, LibraryRepository};
 use tjxy_download_client::{
     AddOutcome, DownloadClient, DownloadClientConfig, DownloadClientError, DownloadClientFactory,
-    IdentifiedTorrent, InfoHash, TorrentStatus,
+    IdentifiedTorrent, InfoHash, TorrentContent, TorrentStatus, TransferLimits,
 };
 use tjxy_server::{AppState, ServerIdentity, build_router};
 use tjxy_test_support::test_database;
@@ -35,6 +35,12 @@ struct FakeClients {
     adds: usize,
     torrents: HashMap<String, (String, f64)>,
     removed: Vec<(String, bool)>,
+    paused: HashMap<String, bool>,
+    limits: HashMap<String, TransferLimits>,
+    sequential: Vec<String>,
+    /// Lifetime (downloaded, uploaded) totals reported per torrent.
+    totals: HashMap<String, (u64, u64)>,
+    content: HashMap<String, TorrentContent>,
 }
 
 struct FakeFactory(Arc<Mutex<FakeClients>>);
@@ -92,6 +98,10 @@ impl DownloadClient for FakeClient {
                         complete: *progress >= 1.0,
                         errored: false,
                         client_state: "downloading".into(),
+                        upload_rate: 512,
+                        downloaded_total: state.totals.get(&hash.to_hex()).map_or(0, |t| t.0),
+                        uploaded_total: state.totals.get(&hash.to_hex()).map_or(0, |t| t.1),
+                        paused: state.paused.get(&hash.to_hex()).copied().unwrap_or(false),
                     })
             })
             .collect())
@@ -102,6 +112,33 @@ impl DownloadClient for FakeClient {
         state.torrents.remove(&hash.to_hex());
         state.removed.push((hash.to_hex(), delete_data));
         Ok(())
+    }
+
+    async fn set_paused(&self, hash: InfoHash, paused: bool) -> Result<(), DownloadClientError> {
+        self.0.lock().unwrap().paused.insert(hash.to_hex(), paused);
+        Ok(())
+    }
+
+    async fn set_limits(
+        &self,
+        hash: InfoHash,
+        limits: TransferLimits,
+    ) -> Result<(), DownloadClientError> {
+        self.0.lock().unwrap().limits.insert(hash.to_hex(), limits);
+        Ok(())
+    }
+
+    async fn content(&self, hash: InfoHash) -> Result<Option<TorrentContent>, DownloadClientError> {
+        Ok(self.0.lock().unwrap().content.get(&hash.to_hex()).cloned())
+    }
+
+    async fn set_sequential(
+        &self,
+        hash: InfoHash,
+        _enabled: bool,
+    ) -> Result<bool, DownloadClientError> {
+        self.0.lock().unwrap().sequential.push(hash.to_hex());
+        Ok(true)
     }
 }
 
@@ -551,4 +588,601 @@ async fn shared_torrent_is_stored_once_and_playable_only_by_its_owners() {
         Path::new(&outside).exists(),
         "TJXY itself never deletes files"
     );
+}
+
+/// Configures the BT space in a fresh folder; returns the folder and its canonical path.
+async fn configure(
+    router: &axum::Router,
+    admin: &str,
+    defaults: Value,
+) -> (TempDir, std::path::PathBuf) {
+    let bt = TempDir::new().unwrap();
+    let root = std::fs::canonicalize(bt.path()).unwrap();
+    let client = create_client(router, admin).await;
+    let mut body = json!({ "ClientId": client["Id"], "RootPath": bt.path().to_str().unwrap() });
+    for (key, value) in defaults.as_object().unwrap() {
+        body[key] = value.clone();
+    }
+    let (status, _, text) =
+        send(router, Method::PUT, "/Admin/Bt/Settings", admin, Some(body)).await;
+    assert_eq!(status, StatusCode::OK, "{text}");
+    (bt, root)
+}
+
+async fn grant(router: &axum::Router, admin: &str, user: &str, extra: Value) -> String {
+    let id = user_id(router, user).await;
+    let mut body = json!({ "Enabled": true });
+    for (key, value) in extra.as_object().unwrap() {
+        body[key] = value.clone();
+    }
+    let (status, _, text) = send(
+        router,
+        Method::PUT,
+        &format!("/Admin/Bt/Users/{id}"),
+        admin,
+        Some(body),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{text}");
+    id
+}
+
+/// A single-file `.torrent` of `size` bytes, base64-encoded for the API.
+fn torrent_file(name: &str, size: u64) -> String {
+    use base64::Engine as _;
+    let info = format!(
+        "d6:lengthi{size}e4:name{}:{name}12:piece lengthi16384e6:pieces20:aaaaaaaaaaaaaaaaaaaae",
+        name.len()
+    );
+    let file = format!("d8:announce14:http://tracker4:info{info}e");
+    base64::engine::general_purpose::STANDARD.encode(file)
+}
+
+#[tokio::test]
+#[allow(clippy::too_many_lines)] // Walks every administrator panel action once.
+async fn admin_panel_controls_tasks_users_traffic_and_orphans() {
+    let database = database().await;
+    let fake = Arc::new(Mutex::new(FakeClients::default()));
+    let app_state = setup(&database, Arc::clone(&fake), Some(cipher())).await;
+    let router = build_router(app_state.clone());
+    let admin = login(&router, "Admin").await;
+    let viewer = login(&router, "Viewer").await;
+    let (_bt, root) = configure(&router, &admin, json!({})).await;
+    let viewer_id = grant(&router, &admin, &viewer, json!({})).await;
+
+    for uri in [
+        "/Admin/Bt/Overview",
+        "/Admin/Bt/Users",
+        "/Admin/Bt/Traffic",
+        "/Admin/Bt/Orphans",
+    ] {
+        let (status, _, _) = send(&router, Method::GET, uri, &viewer, None).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{uri}");
+    }
+
+    let (status, added, text) = send(
+        &router,
+        Method::POST,
+        "/Bt/Torrents",
+        &viewer,
+        Some(json!({ "MagnetUri": MAGNET })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{text}");
+    let torrent_id = added["Torrent"]["Id"].as_str().unwrap().to_owned();
+    let (status, _, _) = send(
+        &router,
+        Method::POST,
+        &format!("/Admin/Bt/Torrents/{torrent_id}/Pause"),
+        &viewer,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+
+    // Pause, resume, and limits reach the client and are recorded.
+    let (status, paused, _) = send(
+        &router,
+        Method::POST,
+        &format!("/Admin/Bt/Torrents/{torrent_id}/Pause"),
+        &admin,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(paused["Paused"], true);
+    assert!(fake.lock().unwrap().paused[HASH]);
+    let (_, list, _) = send(&router, Method::GET, "/Bt/Torrents", &viewer, None).await;
+    assert_eq!(list["Items"][0]["Paused"], true);
+    let (_, resumed, _) = send(
+        &router,
+        Method::POST,
+        &format!("/Admin/Bt/Torrents/{torrent_id}/Resume"),
+        &admin,
+        None,
+    )
+    .await;
+    assert_eq!(resumed["Paused"], false);
+    let limits_uri = format!("/Admin/Bt/Torrents/{torrent_id}/Limits");
+    let (status, limited, _) = send(
+        &router,
+        Method::PUT,
+        &limits_uri,
+        &admin,
+        Some(json!({ "DownloadLimit": 1000, "UploadLimit": null })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(limited["DownloadLimit"], 1000);
+    assert_eq!(
+        fake.lock().unwrap().limits[HASH],
+        TransferLimits {
+            download: Some(1000),
+            upload: None
+        }
+    );
+    let (status, _, _) = send(
+        &router,
+        Method::PUT,
+        &limits_uri,
+        &admin,
+        Some(json!({ "DownloadLimit": 0, "UploadLimit": null })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+
+    // Task filters.
+    for (query, expected) in [
+        ("State=Downloading", 1),
+        ("State=Completed", 0),
+        ("Search=SOME", 1),
+        ("Search=nothing", 0),
+        (&*format!("UserId={viewer_id}"), 1),
+    ] {
+        let (status, list, _) = send(
+            &router,
+            Method::GET,
+            &format!("/Admin/Bt/Torrents?{query}"),
+            &admin,
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{query}");
+        assert_eq!(list["Items"].as_array().unwrap().len(), expected, "{query}");
+    }
+    let (status, _, _) = send(
+        &router,
+        Method::GET,
+        "/Admin/Bt/Torrents?State=Nope",
+        &admin,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+
+    // The monitor records the client's lifetime totals as daily increases.
+    fake.lock()
+        .unwrap()
+        .totals
+        .insert(HASH.to_owned(), (1_000, 300));
+    app_state.poll_downloads_once().await.unwrap();
+    fake.lock()
+        .unwrap()
+        .totals
+        .insert(HASH.to_owned(), (1_500, 300));
+    app_state.poll_downloads_once().await.unwrap();
+    let (status, traffic, text) = send(
+        &router,
+        Method::GET,
+        "/Admin/Bt/Traffic?Days=7",
+        &admin,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{text}");
+    let days = traffic["Days"].as_array().unwrap();
+    assert_eq!(days.len(), 7);
+    assert_eq!(days[6]["DownloadedBytes"], 1_500);
+    assert_eq!(days[6]["UploadedBytes"], 300);
+    let (_, overview, text) = send(&router, Method::GET, "/Admin/Bt/Overview", &admin, None).await;
+    assert_eq!(overview["StateCounts"]["Downloading"], 1, "{text}");
+    assert_eq!(overview["UploadRate"], 512);
+    #[cfg(unix)]
+    assert!(overview["Disk"]["TotalBytes"].as_u64().unwrap() > 0);
+    let (_, all, _) = send(&router, Method::GET, "/Admin/Bt/Torrents", &admin, None).await;
+    assert_eq!(all["Items"][0]["DownloadedBytes"], 1_500);
+
+    // Users: administrators and granted users are listed with their usage.
+    let (_, users, _) = send(&router, Method::GET, "/Admin/Bt/Users", &admin, None).await;
+    let names = users["Items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|user| user["Username"].as_str().unwrap())
+        .collect::<Vec<_>>();
+    assert_eq!(names, ["Admin", "Viewer"]);
+    let viewer_row = &users["Items"][1];
+    assert_eq!(viewer_row["Torrents"], 1);
+    assert_eq!(viewer_row["UsedBytes"], 8192);
+    assert_eq!(users["Items"][0]["EffectiveQuotaBytes"], Value::Null);
+
+    // Orphaned folders: only untracked info-hash directories are listed and deletable.
+    let orphan = "0123456789abcdef0123456789abcdef01234567";
+    std::fs::create_dir_all(root.join(orphan).join("sub")).unwrap();
+    std::fs::write(root.join(orphan).join("sub/a.bin"), [0_u8; 7]).unwrap();
+    std::fs::create_dir_all(root.join("not-a-hash")).unwrap();
+    std::fs::create_dir_all(root.join(HASH)).unwrap();
+    let elsewhere = TempDir::new().unwrap();
+    std::fs::write(elsewhere.path().join("keep.bin"), b"keep").unwrap();
+    let linked = "fedcba9876543210fedcba9876543210fedcba98";
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(elsewhere.path(), root.join(linked)).unwrap();
+    let (status, orphans, text) =
+        send(&router, Method::GET, "/Admin/Bt/Orphans", &admin, None).await;
+    assert_eq!(status, StatusCode::OK, "{text}");
+    assert_eq!(orphans["Writable"], true);
+    let items = orphans["Items"].as_array().unwrap();
+    assert_eq!(items.len(), 1, "{items:?}");
+    assert_eq!(items[0]["InfoHash"], orphan);
+    assert_eq!(items[0]["Size"], 7);
+    for (hash, expected) in [
+        ("not-a-hash", StatusCode::BAD_REQUEST),
+        (HASH, StatusCode::CONFLICT),
+        #[cfg(unix)]
+        (linked, StatusCode::NOT_FOUND),
+    ] {
+        let (status, _, _) = send(
+            &router,
+            Method::DELETE,
+            &format!("/Admin/Bt/Orphans/{hash}"),
+            &admin,
+            None,
+        )
+        .await;
+        assert_eq!(status, expected, "{hash}");
+    }
+    assert!(elsewhere.path().join("keep.bin").exists());
+    let (status, _, _) = send(
+        &router,
+        Method::DELETE,
+        &format!("/Admin/Bt/Orphans/{orphan}"),
+        &viewer,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    let (status, _, _) = send(
+        &router,
+        Method::DELETE,
+        &format!("/Admin/Bt/Orphans/{orphan}"),
+        &admin,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    assert!(!root.join(orphan).exists());
+    assert!(root.join(HASH).exists(), "tracked folders are untouched");
+
+    // Removing the only owner removes the torrent from the client.
+    let (status, _, _) = send(
+        &router,
+        Method::DELETE,
+        &format!("/Admin/Bt/Torrents/{torrent_id}/Owners/{viewer_id}"),
+        &admin,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    assert_eq!(fake.lock().unwrap().removed, vec![(HASH.to_owned(), true)]);
+}
+
+#[tokio::test]
+async fn quotas_limit_users_but_not_administrators() {
+    let database = database().await;
+    let fake = Arc::new(Mutex::new(FakeClients::default()));
+    let router = build_router(setup(&database, Arc::clone(&fake), Some(cipher())).await);
+    let admin = login(&router, "Admin").await;
+    let viewer = login(&router, "Viewer").await;
+    let (_bt, _root) = configure(
+        &router,
+        &admin,
+        json!({ "DefaultQuotaBytes": 100, "DefaultMaxActive": 1, "DefaultDownloadLimit": 2048 }),
+    )
+    .await;
+    let viewer_id = grant(&router, &admin, &viewer, json!({})).await;
+    let add = |token: String, name: &'static str, size: u64| {
+        let router = router.clone();
+        async move {
+            send(
+                &router,
+                Method::POST,
+                "/Bt/Torrents",
+                &token,
+                Some(json!({ "TorrentFile": torrent_file(name, size) })),
+            )
+            .await
+        }
+    };
+
+    let (status, body, _) = add(viewer.clone(), "big.mkv", 150).await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert_eq!(body["Code"], "QuotaExceeded");
+    let (status, _, text) = add(viewer.clone(), "small.mkv", 50).await;
+    assert_eq!(status, StatusCode::CREATED, "{text}");
+    assert_eq!(
+        fake.lock().unwrap().limits.values().next().copied(),
+        Some(TransferLimits {
+            download: Some(2048),
+            upload: None
+        }),
+        "default limits apply to new torrents"
+    );
+    let (status, body, _) = add(viewer.clone(), "other.mkv", 10).await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert_eq!(body["Code"], "TooManyActive");
+
+    // A per-user override replaces the defaults.
+    grant(
+        &router,
+        &admin,
+        &viewer,
+        json!({ "QuotaBytes": 1000, "MaxActive": 5 }),
+    )
+    .await;
+    let (status, _, _) = add(viewer.clone(), "other.mkv", 10).await;
+    assert_eq!(status, StatusCode::CREATED);
+    let (_, quota, _) = send(&router, Method::GET, "/Bt/Quota", &viewer, None).await;
+    assert_eq!(quota["UsedBytes"], 60);
+    assert_eq!(quota["QuotaBytes"], 1000);
+    assert_eq!(quota["Active"], 2);
+    assert_eq!(quota["Exempt"], false);
+    let (_, detail, _) = send(
+        &router,
+        Method::GET,
+        &format!("/Admin/Bt/Users/{viewer_id}"),
+        &admin,
+        None,
+    )
+    .await;
+    assert_eq!(detail["QuotaOverride"], 1000);
+
+    // Administrators are exempt.
+    let (status, _, _) = add(admin.clone(), "huge.mkv", 10_000).await;
+    assert_eq!(status, StatusCode::CREATED);
+    let (_, quota, _) = send(&router, Method::GET, "/Bt/Quota", &admin, None).await;
+    assert_eq!(quota["Exempt"], true);
+}
+
+async fn stream(
+    router: &axum::Router,
+    uri: &str,
+    range: &str,
+) -> (StatusCode, HeaderMapSnapshot, Vec<u8>) {
+    let response = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(uri)
+                .header(header::RANGE, range)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let status = response.status();
+    let headers = response
+        .headers()
+        .iter()
+        .map(|(name, value)| (name.to_string(), value.to_str().unwrap_or("").to_owned()))
+        .collect();
+    let body = response.into_body().collect().await.unwrap().to_bytes();
+    (status, headers, body.to_vec())
+}
+
+type HeaderMapSnapshot = HashMap<String, String>;
+
+#[tokio::test]
+#[allow(clippy::too_many_lines)] // Follows one file from first bytes to completion.
+async fn downloading_files_stream_their_downloaded_prefix_and_remember_positions() {
+    use tjxy_download_client::TorrentFileProgress;
+
+    let database = database().await;
+    let fake = Arc::new(Mutex::new(FakeClients::default()));
+    let app_state = setup(&database, Arc::clone(&fake), Some(cipher())).await;
+    let router = build_router(app_state.clone());
+    let admin = login(&router, "Admin").await;
+    let viewer = login(&router, "Viewer").await;
+    let (_bt, root) = configure(&router, &admin, json!({})).await;
+    grant(&router, &admin, &viewer, json!({})).await;
+    let (_, added, _) = send(
+        &router,
+        Method::POST,
+        "/Bt/Torrents",
+        &viewer,
+        Some(json!({ "MagnetUri": MAGNET })),
+    )
+    .await;
+    let torrent_id = added["Torrent"]["Id"].as_str().unwrap().to_owned();
+
+    // 12-byte file in 4-byte pieces; the first two pieces are downloaded. Transmission keeps
+    // the incomplete file under a `.part` name.
+    let folder = root.join(HASH).join("Show");
+    std::fs::create_dir_all(&folder).unwrap();
+    std::fs::write(folder.join("e01.mkv.part"), b"abcdefgh\0\0\0\0").unwrap();
+    let content = |pieces: [bool; 3], completed: u64| TorrentContent {
+        piece_size: 4,
+        pieces: pieces.to_vec(),
+        files: vec![TorrentFileProgress {
+            path: "Show/e01.mkv".into(),
+            size: 12,
+            completed,
+            offset: Some(0),
+            first_piece: 0,
+        }],
+    };
+    fake.lock()
+        .unwrap()
+        .content
+        .insert(HASH.to_owned(), content([true, true, false], 8));
+    app_state.poll_downloads_once().await.unwrap();
+
+    let files_uri = format!("/Bt/Torrents/{torrent_id}/Files");
+    let (status, files, text) = send(&router, Method::GET, &files_uri, &viewer, None).await;
+    assert_eq!(status, StatusCode::OK, "{text}");
+    let file = &files["Items"][0];
+    assert_eq!(file["Path"], "Show/e01.mkv");
+    assert_eq!(file["Available"], 8);
+    assert_eq!(file["Playable"], true);
+    let file_id = file["Id"].as_str().unwrap().to_owned();
+
+    let (status, ticket, _) = send(
+        &router,
+        Method::POST,
+        &format!("/Bt/Files/{file_id}/PlaybackTicket"),
+        &viewer,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(ticket["SequentialDownload"], true);
+    assert_eq!(fake.lock().unwrap().sequential, vec![HASH.to_owned()]);
+    let stream_url = ticket["StreamUrl"].as_str().unwrap().to_owned();
+
+    let (status, headers, body) = stream(&router, &stream_url, "bytes=0-").await;
+    assert_eq!(status, StatusCode::PARTIAL_CONTENT);
+    assert_eq!(headers["content-range"], "bytes 0-7/12");
+    assert_eq!(body, b"abcdefgh");
+
+    // A request past the downloaded part waits for it.
+    let waiting = {
+        let fake = Arc::clone(&fake);
+        let folder = folder.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(1_500)).await;
+            std::fs::write(folder.join("e01.mkv.part"), b"abcdefghijkl").unwrap();
+            fake.lock()
+                .unwrap()
+                .content
+                .insert(HASH.to_owned(), content([true, true, true], 12));
+        })
+    };
+    let (status, headers, body) = stream(&router, &stream_url, "bytes=10-").await;
+    waiting.await.unwrap();
+    assert_eq!(status, StatusCode::PARTIAL_CONTENT);
+    assert_eq!(headers["content-range"], "bytes 10-11/12");
+    assert_eq!(body, b"kl");
+
+    // Streaming traffic is counted for the viewer.
+    let mut streamed = Value::Null;
+    for _ in 0..50 {
+        let (_, traffic, _) = send(&router, Method::GET, "/Admin/Bt/Traffic", &admin, None).await;
+        streamed = traffic["Users"][0]["StreamBytes"].clone();
+        if streamed == 10 {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    assert_eq!(streamed, 10);
+
+    // Positions are per user and file; 95% counts as watched.
+    let position_uri = format!("/Bt/Files/{file_id}/Position");
+    let (status, _, _) = send(&router, Method::GET, &position_uri, &viewer, None).await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let (status, saved, text) = send(
+        &router,
+        Method::PUT,
+        &position_uri,
+        &viewer,
+        Some(json!({ "PositionTicks": 100, "DurationTicks": 1000 })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{text}");
+    assert_eq!(saved["Played"], false);
+    let (status, _, _) = send(&router, Method::GET, &position_uri, &admin, None).await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "positions follow ownership");
+    let (_, files, _) = send(&router, Method::GET, &files_uri, &viewer, None).await;
+    assert_eq!(files["Items"][0]["Position"]["PositionTicks"], 100);
+
+    // On completion the file keeps its id, so the saved position survives.
+    std::fs::rename(folder.join("e01.mkv.part"), folder.join("e01.mkv")).unwrap();
+    fake.lock().unwrap().torrents.get_mut(HASH).unwrap().1 = 1.0;
+    app_state.poll_downloads_once().await.unwrap();
+    let (_, files, _) = send(&router, Method::GET, &files_uri, &viewer, None).await;
+    assert_eq!(files["Torrent"]["State"], "Completed");
+    assert_eq!(files["Items"][0]["Id"], file_id.as_str());
+    assert_eq!(files["Items"][0]["Position"]["PositionTicks"], 100);
+    let (_, watched, _) = send(
+        &router,
+        Method::PUT,
+        &position_uri,
+        &viewer,
+        Some(json!({ "PositionTicks": 960, "DurationTicks": 1000 })),
+    )
+    .await;
+    assert_eq!(watched["Played"], true);
+    assert_eq!(watched["PositionTicks"], 0);
+}
+
+#[tokio::test]
+async fn unavailable_part_of_a_downloading_file_asks_the_player_to_retry() {
+    use tjxy_download_client::TorrentFileProgress;
+
+    let database = database().await;
+    let fake = Arc::new(Mutex::new(FakeClients::default()));
+    let app_state = setup(&database, Arc::clone(&fake), Some(cipher())).await;
+    let router = build_router(app_state.clone());
+    let admin = login(&router, "Admin").await;
+    let (_bt, root) = configure(&router, &admin, json!({})).await;
+    let (_, added, _) = send(
+        &router,
+        Method::POST,
+        "/Bt/Torrents",
+        &admin,
+        Some(json!({ "MagnetUri": MAGNET })),
+    )
+    .await;
+    let torrent_id = added["Torrent"]["Id"].as_str().unwrap().to_owned();
+    std::fs::create_dir_all(root.join(HASH)).unwrap();
+    std::fs::write(root.join(HASH).join("a.mp4"), [0_u8; 8]).unwrap();
+    fake.lock().unwrap().content.insert(
+        HASH.to_owned(),
+        TorrentContent {
+            piece_size: 4,
+            pieces: vec![true, false],
+            files: vec![TorrentFileProgress {
+                path: "a.mp4".into(),
+                size: 8,
+                completed: 4,
+                offset: Some(0),
+                first_piece: 0,
+            }],
+        },
+    );
+    app_state.poll_downloads_once().await.unwrap();
+    let (_, files, _) = send(
+        &router,
+        Method::GET,
+        &format!("/Bt/Torrents/{torrent_id}/Files"),
+        &admin,
+        None,
+    )
+    .await;
+    let file_id = files["Items"][0]["Id"].as_str().unwrap().to_owned();
+    let response = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(format!("/Bt/Files/{file_id}/stream"))
+                .header(
+                    header::AUTHORIZATION,
+                    format!(r#"MediaBrowser Token="{admin}""#),
+                )
+                .header(header::RANGE, "bytes=4-")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(response.headers()[header::RETRY_AFTER], "5");
 }

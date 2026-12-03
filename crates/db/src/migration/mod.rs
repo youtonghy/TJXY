@@ -88,6 +88,7 @@ mod m20261022_000087_client_releases;
 mod m20261023_000088_stream_addresses;
 mod m20261203_000089_download_clients;
 mod m20261203_000090_bt_space;
+mod m20261204_000091_bt_management;
 
 use std::collections::HashSet;
 
@@ -188,6 +189,44 @@ async fn migration_history(
     }
 }
 
+/// Columns added to existing tables after they were created.
+const REQUIRED_COLUMNS: &[(&str, &str)] = &[
+    ("libraries", "metadata_source_mode"),
+    ("libraries", "local_metadata_access_mode"),
+    ("work_jobs", "local_metadata_access_mode"),
+    ("library_storage_roots", "naming_parser_version"),
+    ("catalog_items", "naming_parser_version"),
+    ("catalog_items", "metadata_payload_version"),
+    ("asset_blobs", "storage_root_id"),
+    ("catalog_publications", "naming_parser_version"),
+    ("publication_catalog_items", "index_number"),
+    ("media_sources", "naming_hints"),
+    ("publication_media_sources", "naming_hints"),
+    ("site_theme_settings", "active_theme_id"),
+    ("site_theme_settings", "configurations"),
+    ("site_theme_settings", "revision"),
+    ("ai_models", "reasoning_effort"),
+    ("ai_messages", "sequence_number"),
+    ("ai_provider_settings", "daily_total_token_limit"),
+    ("ai_provider_settings", "daily_user_token_limit"),
+    ("system_settings", "passkey_enabled"),
+    ("filesystem_storage_configs", "path_index_state"),
+    (
+        "filesystem_storage_configs",
+        "verified_physical_root_identity",
+    ),
+    (
+        "filesystem_storage_configs",
+        "pending_physical_root_identity",
+    ),
+    ("filesystem_storage_configs", "path_index_revision"),
+    ("filesystem_storage_configs", "path_index_error"),
+    ("bt_settings", "default_quota_bytes"),
+    ("bt_access", "quota_bytes"),
+    ("bt_torrents", "uploaded_bytes"),
+    ("bt_torrents", "over_quota"),
+];
+
 async fn validate_current_schema(
     database: &DatabaseConnection,
 ) -> Result<(), SchemaMigrationError> {
@@ -225,44 +264,15 @@ async fn validate_current_schema(
         "bt_torrent_owners",
         "bt_files",
         "bt_playback_tickets",
+        "bt_traffic_daily",
+        "bt_playback_positions",
     ] {
         if !manager.has_table(table).await? {
             missing.push(format!("table {table}"));
             missing_tables.insert(table);
         }
     }
-    for (table, column) in [
-        ("libraries", "metadata_source_mode"),
-        ("libraries", "local_metadata_access_mode"),
-        ("work_jobs", "local_metadata_access_mode"),
-        ("library_storage_roots", "naming_parser_version"),
-        ("catalog_items", "naming_parser_version"),
-        ("catalog_items", "metadata_payload_version"),
-        ("asset_blobs", "storage_root_id"),
-        ("catalog_publications", "naming_parser_version"),
-        ("publication_catalog_items", "index_number"),
-        ("media_sources", "naming_hints"),
-        ("publication_media_sources", "naming_hints"),
-        ("site_theme_settings", "active_theme_id"),
-        ("site_theme_settings", "configurations"),
-        ("site_theme_settings", "revision"),
-        ("ai_models", "reasoning_effort"),
-        ("ai_messages", "sequence_number"),
-        ("ai_provider_settings", "daily_total_token_limit"),
-        ("ai_provider_settings", "daily_user_token_limit"),
-        ("system_settings", "passkey_enabled"),
-        ("filesystem_storage_configs", "path_index_state"),
-        (
-            "filesystem_storage_configs",
-            "verified_physical_root_identity",
-        ),
-        (
-            "filesystem_storage_configs",
-            "pending_physical_root_identity",
-        ),
-        ("filesystem_storage_configs", "path_index_revision"),
-        ("filesystem_storage_configs", "path_index_error"),
-    ] {
+    for &(table, column) in REQUIRED_COLUMNS {
         if !missing_tables.contains(table) && !manager.has_column(table, column).await? {
             missing.push(format!("column {table}.{column}"));
         }
@@ -384,6 +394,7 @@ impl MigratorTrait for Migrator {
             Box::new(m20261023_000088_stream_addresses::Migration),
             Box::new(m20261203_000089_download_clients::Migration),
             Box::new(m20261203_000090_bt_space::Migration),
+            Box::new(m20261204_000091_bt_management::Migration),
         ]
     }
 }

@@ -98,6 +98,10 @@ impl DownloadClient for FakeClient {
                         complete: *progress >= 1.0,
                         errored: false,
                         client_state: "downloading".into(),
+                        upload_rate: 0,
+                        downloaded_total: 0,
+                        uploaded_total: 0,
+                        paused: false,
                     })
             })
             .collect())

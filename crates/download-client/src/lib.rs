@@ -195,6 +195,81 @@ pub struct TorrentStatus {
     pub errored: bool,
     /// Client-specific state label, for display only.
     pub client_state: String,
+    pub upload_rate: u64,
+    /// Bytes downloaded over the torrent's lifetime in this client.
+    pub downloaded_total: u64,
+    /// Bytes uploaded over the torrent's lifetime in this client.
+    pub uploaded_total: u64,
+    /// True when the torrent is stopped (paused) in the client.
+    pub paused: bool,
+}
+
+/// Per-torrent speed limits in bytes per second; `None` means unlimited.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct TransferLimits {
+    pub download: Option<u64>,
+    pub upload: Option<u64>,
+}
+
+/// Download progress of one file inside a torrent.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct TorrentFileProgress {
+    /// Path relative to the torrent's save folder, `/`-separated.
+    pub path: String,
+    pub size: u64,
+    /// Bytes of this file already downloaded (not necessarily contiguous).
+    pub completed: u64,
+    /// Byte offset of the file in the torrent's piece space, when the client reports all files.
+    pub offset: Option<u64>,
+    /// First piece overlapping this file.
+    pub first_piece: u64,
+}
+
+/// File list and piece completion of a torrent whose metadata is known.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct TorrentContent {
+    pub piece_size: u64,
+    /// Whether each piece is downloaded and verified.
+    pub pieces: Vec<bool>,
+    pub files: Vec<TorrentFileProgress>,
+}
+
+impl TorrentContent {
+    /// Bytes from the start of `file` that are certainly downloaded and contiguous.
+    ///
+    /// When the exact file offset is unknown only whole pieces after the first one are counted,
+    /// so the result never claims bytes that are not on disk yet.
+    #[must_use]
+    pub fn readable_prefix(&self, file: &TorrentFileProgress) -> u64 {
+        if file.completed >= file.size {
+            return file.size;
+        }
+        if self.piece_size == 0 {
+            return 0;
+        }
+        let first = file.first_piece;
+        let start = usize::try_from(first).unwrap_or(usize::MAX);
+        let missing = self
+            .pieces
+            .iter()
+            .enumerate()
+            .skip(start)
+            .find(|(_, done)| !**done)
+            .map(|(index, _)| u64::try_from(index).unwrap_or(u64::MAX));
+        let Some(missing) = missing else {
+            return file.size;
+        };
+        let readable = match file.offset {
+            Some(offset) => missing
+                .saturating_mul(self.piece_size)
+                .saturating_sub(offset),
+            None => missing
+                .saturating_sub(first)
+                .saturating_sub(1)
+                .saturating_mul(self.piece_size),
+        };
+        readable.min(file.size)
+    }
 }
 
 /// Operations TJXY needs from a download client.
@@ -219,6 +294,39 @@ pub trait DownloadClient: Send + Sync {
     /// Removes a torrent from the client, deleting its downloaded data only when `delete_data`
     /// is set. Removing an unknown torrent succeeds.
     async fn remove(&self, hash: InfoHash, delete_data: bool) -> Result<(), DownloadClientError>;
+
+    /// Stops (`paused`) or starts a torrent.
+    async fn set_paused(&self, _hash: InfoHash, _paused: bool) -> Result<(), DownloadClientError> {
+        Err(DownloadClientError::Unsupported)
+    }
+
+    /// Sets this torrent's own speed limits, leaving the client's global limits alone.
+    async fn set_limits(
+        &self,
+        _hash: InfoHash,
+        _limits: TransferLimits,
+    ) -> Result<(), DownloadClientError> {
+        Err(DownloadClientError::Unsupported)
+    }
+
+    /// Reads file progress and piece completion. Returns `None` for an unknown torrent or one
+    /// whose metadata is still being fetched.
+    async fn content(
+        &self,
+        _hash: InfoHash,
+    ) -> Result<Option<TorrentContent>, DownloadClientError> {
+        Err(DownloadClientError::Unsupported)
+    }
+
+    /// Turns sequential (in-order) downloading on or off. Returns `false` when this client
+    /// version cannot download sequentially.
+    async fn set_sequential(
+        &self,
+        _hash: InfoHash,
+        _enabled: bool,
+    ) -> Result<bool, DownloadClientError> {
+        Ok(false)
+    }
 }
 
 /// Builds clients; replaced by fakes in tests.
@@ -276,6 +384,8 @@ pub enum DownloadClientError {
     InvalidResponse,
     #[error("download client HTTP setup failed")]
     Setup,
+    #[error("download client does not support this operation")]
+    Unsupported,
 }
 
 fn validate_save_path(save_path: &str) -> Result<(), DownloadClientError> {
@@ -316,6 +426,55 @@ mod tests {
         ] {
             assert!(normalize_base_url(invalid).is_err(), "{invalid}");
         }
+    }
+
+    fn content(pieces: &[bool], files: Vec<TorrentFileProgress>) -> TorrentContent {
+        TorrentContent {
+            piece_size: 100,
+            pieces: pieces.to_vec(),
+            files,
+        }
+    }
+
+    fn file(
+        size: u64,
+        completed: u64,
+        offset: Option<u64>,
+        first_piece: u64,
+    ) -> TorrentFileProgress {
+        TorrentFileProgress {
+            path: "a.mkv".into(),
+            size,
+            completed,
+            offset,
+            first_piece,
+        }
+    }
+
+    #[test]
+    fn readable_prefix_stops_at_first_missing_piece() {
+        // File occupies bytes 150..550: pieces 1..=5. Pieces 1, 2, 3 are done, 4 is not.
+        let pieces = [false, true, true, true, false, true];
+        let exact = file(400, 300, Some(150), 1);
+        assert_eq!(content(&pieces, vec![]).readable_prefix(&exact), 250);
+        // Without an exact offset only pieces after the first are trusted: (4 - 1 - 1) * 100.
+        let unknown = file(400, 300, None, 1);
+        assert_eq!(content(&pieces, vec![]).readable_prefix(&unknown), 200);
+        // A missing first piece means nothing is readable.
+        let pieces = [true, false, true];
+        assert_eq!(
+            content(&pieces, vec![]).readable_prefix(&file(200, 100, Some(100), 1)),
+            0
+        );
+        // All pieces present, or the file itself complete, means the whole file.
+        assert_eq!(
+            content(&[true, true], vec![]).readable_prefix(&file(150, 0, Some(20), 0)),
+            150
+        );
+        assert_eq!(
+            content(&[false], vec![]).readable_prefix(&file(80, 80, None, 0)),
+            80
+        );
     }
 
     #[test]

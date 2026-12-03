@@ -13,13 +13,13 @@ use url::Url;
 
 use crate::{
     AddOutcome, DownloadClient, DownloadClientConfig, DownloadClientError, IdentifiedTorrent,
-    InfoHash, TorrentSource, TorrentStatus,
+    InfoHash, TorrentContent, TorrentFileProgress, TorrentSource, TorrentStatus, TransferLimits,
     http::{bounded_body, transport_error},
     validate_save_path,
 };
 
 const SESSION_HEADER: &str = "X-Transmission-Session-Id";
-const STATUS_FIELDS: [&str; 10] = [
+const STATUS_FIELDS: [&str; 13] = [
     "hashString",
     "name",
     "percentDone",
@@ -30,7 +30,15 @@ const STATUS_FIELDS: [&str; 10] = [
     "error",
     "downloadDir",
     "metadataPercentComplete",
+    "rateUpload",
+    "downloadedEver",
+    "uploadedEver",
 ];
+const CONTENT_FIELDS: [&str; 5] = ["hashString", "files", "pieceSize", "pieceCount", "pieces"];
+/// Transmission speed limits are expressed in kB/s with 1000-byte kilobytes.
+const SPEED_UNIT: u64 = 1000;
+/// Transmission `tr_torrent_activity` value for a stopped torrent.
+const STOPPED: i64 = 0;
 /// Transmission `tr_stat.error` value for local errors (missing files, disk full).
 const LOCAL_ERROR: i64 = 3;
 
@@ -133,6 +141,35 @@ struct TorrentFields {
     download_dir: String,
     #[serde(default = "complete_metadata")]
     metadata_percent_complete: f64,
+    #[serde(default)]
+    rate_upload: i64,
+    #[serde(default)]
+    downloaded_ever: i64,
+    #[serde(default)]
+    uploaded_ever: i64,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ContentFields {
+    #[serde(default)]
+    files: Vec<FileFields>,
+    #[serde(default)]
+    piece_size: u64,
+    #[serde(default)]
+    piece_count: u64,
+    #[serde(default)]
+    pieces: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct FileFields {
+    name: String,
+    #[serde(default)]
+    length: u64,
+    #[serde(default)]
+    bytes_completed: u64,
 }
 
 const fn complete_metadata() -> f64 {
@@ -171,6 +208,10 @@ impl TryFrom<TorrentFields> for TorrentStatus {
                 && !checking,
             errored: value.error == LOCAL_ERROR,
             client_state: status_label(value.status).to_owned(),
+            upload_rate: u64::try_from(value.rate_upload).unwrap_or(0),
+            downloaded_total: u64::try_from(value.downloaded_ever).unwrap_or(0),
+            uploaded_total: u64::try_from(value.uploaded_ever).unwrap_or(0),
+            paused: value.status == STOPPED,
         })
     }
 }
@@ -254,11 +295,142 @@ impl DownloadClient for TransmissionClient {
         .await
         .map(|_| ())
     }
+
+    async fn set_paused(&self, hash: InfoHash, paused: bool) -> Result<(), DownloadClientError> {
+        let method = if paused {
+            "torrent-stop"
+        } else {
+            "torrent-start"
+        };
+        self.rpc(method, json!({ "ids": [hash.to_hex()] }))
+            .await
+            .map(|_| ())
+    }
+
+    async fn set_limits(
+        &self,
+        hash: InfoHash,
+        limits: TransferLimits,
+    ) -> Result<(), DownloadClientError> {
+        self.rpc(
+            "torrent-set",
+            json!({
+                "ids": [hash.to_hex()],
+                "downloadLimited": limits.download.is_some(),
+                "downloadLimit": limits.download.map_or(0, kilobytes),
+                "uploadLimited": limits.upload.is_some(),
+                "uploadLimit": limits.upload.map_or(0, kilobytes),
+            }),
+        )
+        .await
+        .map(|_| ())
+    }
+
+    async fn content(&self, hash: InfoHash) -> Result<Option<TorrentContent>, DownloadClientError> {
+        let result = self
+            .rpc(
+                "torrent-get",
+                json!({ "ids": [hash.to_hex()], "fields": CONTENT_FIELDS }),
+            )
+            .await?;
+        let mut torrents: Vec<ContentFields> = serde_json::from_value(
+            result
+                .get("torrents")
+                .cloned()
+                .ok_or(DownloadClientError::InvalidResponse)?,
+        )
+        .map_err(|_| DownloadClientError::InvalidResponse)?;
+        let Some(torrent) = torrents.pop() else {
+            return Ok(None);
+        };
+        if torrent.piece_size == 0 || torrent.files.is_empty() {
+            return Ok(None);
+        }
+        let pieces = decode_bitfield(&torrent.pieces, torrent.piece_count)?;
+        let mut offset = 0_u64;
+        let files = torrent
+            .files
+            .into_iter()
+            .map(|file| {
+                let progress = TorrentFileProgress {
+                    first_piece: offset / torrent.piece_size,
+                    offset: Some(offset),
+                    completed: file.bytes_completed.min(file.length),
+                    size: file.length,
+                    path: file.name,
+                };
+                offset = offset.saturating_add(file.length);
+                progress
+            })
+            .collect();
+        Ok(Some(TorrentContent {
+            piece_size: torrent.piece_size,
+            pieces,
+            files,
+        }))
+    }
+
+    async fn set_sequential(
+        &self,
+        hash: InfoHash,
+        enabled: bool,
+    ) -> Result<bool, DownloadClientError> {
+        let ids = [hash.to_hex()];
+        self.rpc(
+            "torrent-set",
+            json!({ "ids": ids, "sequentialDownload": enabled }),
+        )
+        .await?;
+        // Daemons before 4.1 silently ignore the field; reading it back shows whether it stuck.
+        let result = self
+            .rpc(
+                "torrent-get",
+                json!({ "ids": ids, "fields": ["hashString", "sequentialDownload"] }),
+            )
+            .await?;
+        Ok(result
+            .get("torrents")
+            .and_then(Value::as_array)
+            .and_then(|torrents| torrents.first())
+            .and_then(|torrent| torrent.get("sequentialDownload"))
+            .and_then(Value::as_bool)
+            == Some(enabled))
+    }
+}
+
+/// Rounds a byte rate up to whole kilobytes so a small limit never becomes "zero".
+fn kilobytes(bytes_per_second: u64) -> u64 {
+    bytes_per_second.div_ceil(SPEED_UNIT).max(1)
+}
+
+/// Decodes Transmission's base64 piece bitfield (most significant bit first).
+fn decode_bitfield(encoded: &str, piece_count: u64) -> Result<Vec<bool>, DownloadClientError> {
+    let bytes = STANDARD
+        .decode(encoded.trim())
+        .map_err(|_| DownloadClientError::InvalidResponse)?;
+    let count = usize::try_from(piece_count).map_err(|_| DownloadClientError::InvalidResponse)?;
+    if bytes.len() * 8 < count {
+        return Err(DownloadClientError::InvalidResponse);
+    }
+    Ok((0..count)
+        .map(|index| bytes[index / 8] & (0x80 >> (index % 8)) != 0)
+        .collect())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn bitfield_is_most_significant_bit_first() {
+        assert_eq!(
+            decode_bitfield(&STANDARD.encode([0b1010_0000]), 4).unwrap(),
+            [true, false, true, false]
+        );
+        assert!(decode_bitfield(&STANDARD.encode([0xff]), 9).is_err());
+        assert_eq!(kilobytes(1), 1);
+        assert_eq!(kilobytes(2_500), 3);
+    }
 
     #[test]
     fn rpc_endpoint_accepts_origin_or_full_rpc_url() {

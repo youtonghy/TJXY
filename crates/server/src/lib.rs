@@ -1256,16 +1256,49 @@ fn admin_download_routes() -> Router<AppState> {
             "/Admin/Bt/Settings",
             get(downloads::bt::admin_settings).put(downloads::bt::admin_save_settings),
         )
+        .route("/Admin/Bt/Overview", get(downloads::bt::admin_overview))
         .route("/Admin/Bt/Torrents", get(downloads::bt::admin_list))
         .route(
             "/Admin/Bt/Torrents/{id}",
             axum::routing::delete(downloads::bt::admin_remove),
         )
         .route(
+            "/Admin/Bt/Torrents/{id}/Pause",
+            post(downloads::bt::admin_pause),
+        )
+        .route(
+            "/Admin/Bt/Torrents/{id}/Resume",
+            post(downloads::bt::admin_resume),
+        )
+        .route(
+            "/Admin/Bt/Torrents/{id}/Limits",
+            axum::routing::put(downloads::bt::admin_limits),
+        )
+        .route(
+            "/Admin/Bt/Torrents/{id}/Owners/{user_id}",
+            axum::routing::delete(downloads::bt::admin_remove_owner),
+        )
+        .route(
+            "/Admin/Bt/Torrents/{id}/Files",
+            get(downloads::bt::admin_files),
+        )
+        .route("/Admin/Bt/Orphans", get(downloads::bt::admin_orphans))
+        .route(
+            "/Admin/Bt/Orphans/{hash}",
+            axum::routing::delete(downloads::bt::admin_delete_orphan),
+        )
+        .route("/Admin/Bt/Users", get(downloads::bt::admin_users))
+        .route(
+            "/Admin/Bt/Users/{user_id}",
+            get(downloads::bt::admin_user).put(downloads::bt::admin_save_user),
+        )
+        .route("/Admin/Bt/Traffic", get(downloads::bt::admin_traffic))
+        .route(
             "/Admin/Bt/Access/{user_id}",
             get(downloads::bt::admin_access).put(downloads::bt::admin_set_access),
         )
         .route("/Bt/Status", get(downloads::bt::status))
+        .route("/Bt/Quota", get(downloads::bt::quota))
         .route(
             "/Bt/Torrents",
             get(downloads::bt::list)
@@ -1280,6 +1313,10 @@ fn admin_download_routes() -> Router<AppState> {
         .route(
             "/Bt/Files/{id}/PlaybackTicket",
             post(downloads::bt::issue_ticket),
+        )
+        .route(
+            "/Bt/Files/{id}/Position",
+            get(downloads::bt::get_position).put(downloads::bt::save_position),
         )
         .route(
             "/Bt/Files/{id}/stream",

@@ -102,8 +102,10 @@ pub use auth::{
     SessionCapabilitiesDraft, SessionDraft,
 };
 pub use bt::{
-    BtFileRecord, BtMediaKind, BtOwnerRecord, BtPlaybackTicketDraft, BtRepository,
-    BtRepositoryError, BtSettings, BtTorrentRecord, BtTorrentState, NewBtFile, NewBtTorrent,
+    BtDefaults, BtFileRecord, BtMediaKind, BtOwnerRecord, BtPlaybackTicketDraft, BtPosition,
+    BtQuota, BtRepository, BtRepositoryError, BtSettings, BtTorrentFilter, BtTorrentRecord,
+    BtTorrentState, BtTorrentSummary, BtTrafficRecord, BtTransfer, BtUsage, BtUserSummary,
+    NewBtFile, NewBtTorrent,
 };
 pub use cache_invalidation::{
     CacheInvalidationClock, CacheInvalidationRepository, CacheInvalidationRepositoryError,

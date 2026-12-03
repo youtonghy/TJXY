@@ -14,12 +14,21 @@ use uuid::Uuid;
 
 use crate::download::{DownloadTaskProgress, clip, is_unique_violation, validate_label};
 
+mod management;
+
+pub use management::{
+    BtDefaults, BtPosition, BtQuota, BtTorrentFilter, BtTorrentSummary, BtTrafficRecord,
+    BtTransfer, BtUsage, BtUserSummary,
+};
+
 const SETTINGS: &str = "bt_settings";
 const ACCESS: &str = "bt_access";
 const TORRENTS: &str = "bt_torrents";
 const OWNERS: &str = "bt_torrent_owners";
 const FILES: &str = "bt_files";
 const TICKETS: &str = "bt_playback_tickets";
+const TRAFFIC: &str = "bt_traffic_daily";
+const POSITIONS: &str = "bt_playback_positions";
 const SETTINGS_ROW: i32 = 1;
 const PATH_MAX_CHARS: usize = 1024;
 const FILE_PATH_MAX_CHARS: usize = 2048;
@@ -48,6 +57,7 @@ pub struct BtSettings {
     pub client_id: Uuid,
     /// Absolute folder on this host; each torrent is saved in `<root_path>/<info-hash>`.
     pub root_path: String,
+    pub defaults: BtDefaults,
     pub revision: i64,
     pub updated_at: DateTime<Utc>,
 }
@@ -96,6 +106,10 @@ pub struct NewBtTorrent {
     pub info_hash: String,
     pub root_path: String,
     pub name: String,
+    /// Size declared by a `.torrent` file; 0 until known for magnet links.
+    pub total_size: i64,
+    pub download_limit: Option<i64>,
+    pub upload_limit: Option<i64>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -112,6 +126,19 @@ pub struct BtTorrentRecord {
     pub progress_basis_points: i32,
     pub download_rate: i64,
     pub total_size: i64,
+    pub upload_rate: i64,
+    /// Lifetime totals last reported by the download client.
+    pub downloaded_bytes: i64,
+    pub uploaded_bytes: i64,
+    /// Paused by an administrator.
+    pub paused: bool,
+    /// TJXY asked the client to download in order for playback.
+    pub sequential: bool,
+    /// The torrent pushed an owner past their storage quota once its size became known.
+    pub over_quota: bool,
+    /// Per-torrent speed limits in bytes per second; `None` is unlimited.
+    pub download_limit: Option<i64>,
+    pub upload_limit: Option<i64>,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
     pub completed_at: Option<DateTime<Utc>>,
@@ -196,7 +223,19 @@ impl<'connection> BtRepository<'connection> {
     /// Returns database errors.
     pub async fn settings(&self) -> Result<Option<BtSettings>, BtRepositoryError> {
         let query = Query::select()
-            .columns(["client_id", "root_path", "revision", "updated_at"].map(Alias::new))
+            .columns(
+                [
+                    "client_id",
+                    "root_path",
+                    "revision",
+                    "updated_at",
+                    "default_quota_bytes",
+                    "default_max_active",
+                    "default_download_limit",
+                    "default_upload_limit",
+                ]
+                .map(Alias::new),
+            )
             .from(Alias::new(SETTINGS))
             .and_where(Expr::col(Alias::new("id")).eq(SETTINGS_ROW))
             .to_owned();
@@ -207,6 +246,12 @@ impl<'connection> BtRepository<'connection> {
                 Ok(BtSettings {
                     client_id: row.try_get("", "client_id")?,
                     root_path: row.try_get("", "root_path")?,
+                    defaults: BtDefaults {
+                        quota_bytes: row.try_get("", "default_quota_bytes")?,
+                        max_active: row.try_get("", "default_max_active")?,
+                        download_limit: row.try_get("", "default_download_limit")?,
+                        upload_limit: row.try_get("", "default_upload_limit")?,
+                    },
                     revision: row.try_get("", "revision")?,
                     updated_at: row.try_get("", "updated_at")?,
                 })
@@ -223,9 +268,11 @@ impl<'connection> BtRepository<'connection> {
         &self,
         client_id: Uuid,
         root_path: &str,
+        defaults: &BtDefaults,
         expected_revision: Option<i64>,
     ) -> Result<BtSettings, BtRepositoryError> {
         validate_text(root_path, PATH_MAX_CHARS)?;
+        defaults.validate()?;
         let backend = self.database.get_database_backend();
         let now = Utc::now();
         let result = if let Some(revision) = expected_revision {
@@ -233,6 +280,13 @@ impl<'connection> BtRepository<'connection> {
                 .table(Alias::new(SETTINGS))
                 .value(Alias::new("client_id"), client_id)
                 .value(Alias::new("root_path"), root_path)
+                .value(Alias::new("default_quota_bytes"), defaults.quota_bytes)
+                .value(Alias::new("default_max_active"), defaults.max_active)
+                .value(
+                    Alias::new("default_download_limit"),
+                    defaults.download_limit,
+                )
+                .value(Alias::new("default_upload_limit"), defaults.upload_limit)
                 .value(Alias::new("revision"), revision + 1)
                 .value(Alias::new("updated_at"), now)
                 .and_where(Expr::col(Alias::new("id")).eq(SETTINGS_ROW))
@@ -242,13 +296,30 @@ impl<'connection> BtRepository<'connection> {
         } else {
             let insert = Query::insert()
                 .into_table(Alias::new(SETTINGS))
-                .columns(["id", "client_id", "root_path", "revision", "updated_at"].map(Alias::new))
+                .columns(
+                    [
+                        "id",
+                        "client_id",
+                        "root_path",
+                        "revision",
+                        "updated_at",
+                        "default_quota_bytes",
+                        "default_max_active",
+                        "default_download_limit",
+                        "default_upload_limit",
+                    ]
+                    .map(Alias::new),
+                )
                 .values_panic([
                     SETTINGS_ROW.into(),
                     client_id.into(),
                     root_path.into(),
                     1_i64.into(),
                     now.into(),
+                    defaults.quota_bytes.into(),
+                    defaults.max_active.into(),
+                    defaults.download_limit.into(),
+                    defaults.upload_limit.into(),
                 ])
                 .to_owned();
             self.database.execute(backend.build(&insert)).await
@@ -344,6 +415,8 @@ impl<'connection> BtRepository<'connection> {
         validate_text(&torrent.root_path, PATH_MAX_CHARS)?;
         validate_label(&torrent.name, NAME_MAX_CHARS)
             .map_err(|_| BtRepositoryError::InvalidInput)?;
+        management::validate_limit_value(torrent.download_limit)?;
+        management::validate_limit_value(torrent.upload_limit)?;
         let id = Uuid::new_v4();
         let now = Utc::now();
         let transaction = self.database.begin().await?;
@@ -362,6 +435,8 @@ impl<'connection> BtRepository<'connection> {
                         "progress_basis_points",
                         "download_rate",
                         "total_size",
+                        "download_limit",
+                        "upload_limit",
                         "created_at",
                         "updated_at",
                     ]
@@ -376,7 +451,9 @@ impl<'connection> BtRepository<'connection> {
                     BtTorrentState::Downloading.as_str().into(),
                     0_i32.into(),
                     0_i64.into(),
-                    0_i64.into(),
+                    torrent.total_size.max(0).into(),
+                    torrent.download_limit.into(),
+                    torrent.upload_limit.into(),
                     now.into(),
                     now.into(),
                 ])
@@ -672,6 +749,7 @@ impl<'connection> BtRepository<'connection> {
                 .table(Alias::new(TORRENTS))
                 .value(Alias::new("state"), BtTorrentState::Removing.as_str())
                 .value(Alias::new("download_rate"), 0_i64)
+                .value(Alias::new("upload_rate"), 0_i64)
                 .and_where(Expr::col(Alias::new("id")).eq(torrent_id))
                 .to_owned();
             transaction.execute(backend.build(&update)).await?;
@@ -768,15 +846,7 @@ impl<'connection> BtRepository<'connection> {
         total_size: i64,
         files: &[NewBtFile],
     ) -> Result<bool, BtRepositoryError> {
-        for file in files {
-            validate_text(&file.relative_path, FILE_PATH_MAX_CHARS)?;
-            if file.size < 0 {
-                return Err(BtRepositoryError::InvalidInput);
-            }
-        }
-        if i32::try_from(files.len()).is_err() {
-            return Err(BtRepositoryError::InvalidInput);
-        }
+        validate_files(files)?;
         let transaction = self.database.begin().await?;
         let result = async {
             let backend = transaction.get_database_backend();
@@ -801,33 +871,7 @@ impl<'connection> BtRepository<'connection> {
             {
                 return Ok(false);
             }
-            let mut ordinal = 0_i32;
-            for chunk in files.chunks(FILE_INSERT_CHUNK) {
-                let mut insert = Query::insert();
-                insert.into_table(Alias::new(FILES)).columns(
-                    [
-                        "id",
-                        "torrent_id",
-                        "ordinal",
-                        "relative_path",
-                        "size",
-                        "media_kind",
-                    ]
-                    .map(Alias::new),
-                );
-                for file in chunk {
-                    insert.values_panic([
-                        Uuid::new_v4().into(),
-                        id.into(),
-                        ordinal.into(),
-                        file.relative_path.clone().into(),
-                        file.size.into(),
-                        file.media_kind.as_str().into(),
-                    ]);
-                    ordinal += 1;
-                }
-                transaction.execute(backend.build(&insert)).await?;
-            }
+            write_files(&transaction, id, files, true).await?;
             Ok(true)
         }
         .await;
@@ -899,6 +943,11 @@ impl<'connection> BtRepository<'connection> {
                 .and_where(Expr::col(Alias::new("file_id")).in_subquery(file_ids(id)))
                 .to_owned();
             transaction.execute(backend.build(&tickets)).await?;
+            let positions = Query::delete()
+                .from_table(Alias::new(POSITIONS))
+                .and_where(Expr::col(Alias::new("file_id")).in_subquery(file_ids(id)))
+                .to_owned();
+            transaction.execute(backend.build(&positions)).await?;
             // Explicit rather than relying on SQLite foreign-key enforcement being enabled.
             for (table, column) in [(FILES, "torrent_id"), (OWNERS, "torrent_id")] {
                 let delete = Query::delete()
@@ -940,7 +989,8 @@ impl<'connection> BtRepository<'connection> {
             .collect()
     }
 
-    /// Loads a file and its completed torrent, only if this user owns that torrent.
+    /// Loads a file and its torrent, only if this user owns that torrent and it is completed or
+    /// still downloading (files of a downloading torrent may be partially present).
     ///
     /// # Errors
     ///
@@ -967,7 +1017,12 @@ impl<'connection> BtRepository<'connection> {
         Ok(self
             .owned(user_id, file.torrent_id)
             .await?
-            .filter(|torrent| torrent.state == BtTorrentState::Completed)
+            .filter(|torrent| {
+                matches!(
+                    torrent.state,
+                    BtTorrentState::Completed | BtTorrentState::Downloading
+                )
+            })
             .map(|torrent| (file, torrent)))
     }
 
@@ -1081,21 +1136,24 @@ impl<'connection> BtRepository<'connection> {
             .transpose()
     }
 
+    /// Deletes playback tickets and positions of a torrent's files for one user or everyone.
     async fn delete_tickets_for_torrent_user(
         &self,
         torrent_id: Uuid,
         user_id: Option<Uuid>,
     ) -> Result<(), BtRepositoryError> {
-        let mut delete = Query::delete();
-        delete
-            .from_table(Alias::new(TICKETS))
-            .and_where(Expr::col(Alias::new("file_id")).in_subquery(file_ids(torrent_id)));
-        if let Some(user_id) = user_id {
-            delete.and_where(Expr::col(Alias::new("user_id")).eq(user_id));
+        for table in [TICKETS, POSITIONS] {
+            let mut delete = Query::delete();
+            delete
+                .from_table(Alias::new(table))
+                .and_where(Expr::col(Alias::new("file_id")).in_subquery(file_ids(torrent_id)));
+            if let Some(user_id) = user_id {
+                delete.and_where(Expr::col(Alias::new("user_id")).eq(user_id));
+            }
+            self.database
+                .execute(self.database.get_database_backend().build(&delete))
+                .await?;
         }
-        self.database
-            .execute(self.database.get_database_backend().build(&delete))
-            .await?;
         Ok(())
     }
 
@@ -1147,7 +1205,7 @@ pub(crate) async fn delete_for_user_on<Connection: ConnectionTrait>(
     connection: &Connection,
     user_id: Uuid,
 ) -> Result<(), DbErr> {
-    for table in [TICKETS, OWNERS, ACCESS] {
+    for table in [TICKETS, POSITIONS, TRAFFIC, OWNERS, ACCESS] {
         let delete = Query::delete()
             .from_table(Alias::new(table))
             .and_where(Expr::col(Alias::new("user_id")).eq(user_id))
@@ -1180,6 +1238,111 @@ pub(crate) async fn client_in_use_on<Connection: ConnectionTrait>(
         }
     }
     Ok(false)
+}
+
+fn validate_files(files: &[NewBtFile]) -> Result<(), BtRepositoryError> {
+    for file in files {
+        validate_text(&file.relative_path, FILE_PATH_MAX_CHARS)?;
+        if file.size < 0 {
+            return Err(BtRepositoryError::InvalidInput);
+        }
+    }
+    if i32::try_from(files.len()).is_err() {
+        return Err(BtRepositoryError::InvalidInput);
+    }
+    Ok(())
+}
+
+/// Records a torrent's file list, keeping the id of every file whose path is already known so
+/// playback positions survive the switch from the client's listing to the on-disk listing.
+/// With `delete_missing`, files no longer listed are removed with their tickets and positions.
+async fn write_files<Connection: ConnectionTrait>(
+    connection: &Connection,
+    torrent_id: Uuid,
+    files: &[NewBtFile],
+    delete_missing: bool,
+) -> Result<(), BtRepositoryError> {
+    let backend = connection.get_database_backend();
+    let query = file_select()
+        .and_where(Expr::col(Alias::new("torrent_id")).eq(torrent_id))
+        .to_owned();
+    let existing = connection
+        .query_all(backend.build(&query))
+        .await?
+        .iter()
+        .map(file_from_row)
+        .collect::<Result<Vec<_>, _>>()?;
+    let known = existing
+        .iter()
+        .map(|file| (file.relative_path.as_str(), file))
+        .collect::<std::collections::HashMap<_, _>>();
+    let mut inserts = Vec::new();
+    for (ordinal, file) in files.iter().enumerate() {
+        let ordinal = i32::try_from(ordinal).map_err(|_| BtRepositoryError::InvalidInput)?;
+        match known.get(file.relative_path.as_str()) {
+            Some(current)
+                if current.ordinal == ordinal
+                    && current.size == file.size
+                    && current.media_kind == file.media_kind => {}
+            Some(current) => {
+                let update = Query::update()
+                    .table(Alias::new(FILES))
+                    .value(Alias::new("ordinal"), ordinal)
+                    .value(Alias::new("size"), file.size)
+                    .value(Alias::new("media_kind"), file.media_kind.as_str())
+                    .and_where(Expr::col(Alias::new("id")).eq(current.id))
+                    .to_owned();
+                connection.execute(backend.build(&update)).await?;
+            }
+            None => inserts.push((ordinal, file)),
+        }
+    }
+    for chunk in inserts.chunks(FILE_INSERT_CHUNK) {
+        let mut insert = Query::insert();
+        insert.into_table(Alias::new(FILES)).columns(
+            [
+                "id",
+                "torrent_id",
+                "ordinal",
+                "relative_path",
+                "size",
+                "media_kind",
+            ]
+            .map(Alias::new),
+        );
+        for (ordinal, file) in chunk {
+            insert.values_panic([
+                Uuid::new_v4().into(),
+                torrent_id.into(),
+                (*ordinal).into(),
+                file.relative_path.clone().into(),
+                file.size.into(),
+                file.media_kind.as_str().into(),
+            ]);
+        }
+        connection.execute(backend.build(&insert)).await?;
+    }
+    if delete_missing {
+        let listed = files
+            .iter()
+            .map(|file| file.relative_path.as_str())
+            .collect::<std::collections::HashSet<_>>();
+        let stale = existing
+            .iter()
+            .filter(|file| !listed.contains(file.relative_path.as_str()))
+            .map(|file| file.id)
+            .collect::<Vec<_>>();
+        for chunk in stale.chunks(FILE_INSERT_CHUNK) {
+            for (table, column) in [(TICKETS, "file_id"), (POSITIONS, "file_id"), (FILES, "id")] {
+                let delete = Query::delete()
+                    .from_table(Alias::new(table))
+                    .and_where(Expr::col(Alias::new(column)).is_in(chunk.iter().copied()))
+                    .to_owned();
+                connection.execute(backend.build(&delete)).await?;
+            }
+        }
+    }
+    Ok(())
 }
 
 fn owner_insert(
@@ -1225,6 +1388,14 @@ fn torrent_select() -> SelectStatement {
                 "progress_basis_points",
                 "download_rate",
                 "total_size",
+                "upload_rate",
+                "downloaded_bytes",
+                "uploaded_bytes",
+                "paused",
+                "sequential",
+                "over_quota",
+                "download_limit",
+                "upload_limit",
                 "created_at",
                 "updated_at",
                 "completed_at",
@@ -1265,6 +1436,14 @@ fn torrent_from_row(row: &QueryResult) -> Result<BtTorrentRecord, BtRepositoryEr
         progress_basis_points: row.try_get("", "progress_basis_points")?,
         download_rate: row.try_get("", "download_rate")?,
         total_size: row.try_get("", "total_size")?,
+        upload_rate: row.try_get("", "upload_rate")?,
+        downloaded_bytes: row.try_get("", "downloaded_bytes")?,
+        uploaded_bytes: row.try_get("", "uploaded_bytes")?,
+        paused: row.try_get("", "paused")?,
+        sequential: row.try_get("", "sequential")?,
+        over_quota: row.try_get("", "over_quota")?,
+        download_limit: row.try_get("", "download_limit")?,
+        upload_limit: row.try_get("", "upload_limit")?,
         created_at: row.try_get("", "created_at")?,
         updated_at: row.try_get("", "updated_at")?,
         completed_at: row.try_get("", "completed_at")?,

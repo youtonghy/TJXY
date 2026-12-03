@@ -90,6 +90,7 @@ pub struct IdentifiedTorrent {
     source: TorrentSource,
     info_hash: InfoHash,
     name: Option<String>,
+    total_size: Option<u64>,
 }
 
 impl IdentifiedTorrent {
@@ -100,14 +101,18 @@ impl IdentifiedTorrent {
     /// Returns [`DownloadClientError::InvalidTorrent`] when the magnet has no v1 `btih`
     /// topic, or the file is not a bencoded dictionary with an `info` dictionary.
     pub fn identify(source: TorrentSource) -> Result<Self, DownloadClientError> {
-        let (info_hash, name) = match &source {
-            TorrentSource::Magnet(uri) => parse_magnet(uri)?,
+        let (info_hash, name, total_size) = match &source {
+            TorrentSource::Magnet(uri) => {
+                let (hash, name) = parse_magnet(uri)?;
+                (hash, name, None)
+            }
             TorrentSource::File(bytes) => parse_torrent_file(bytes)?,
         };
         Ok(Self {
             source,
             info_hash,
             name,
+            total_size,
         })
     }
 
@@ -125,6 +130,13 @@ impl IdentifiedTorrent {
     #[must_use]
     pub fn name(&self) -> Option<&str> {
         self.name.as_deref()
+    }
+
+    /// Total payload size declared by a `.torrent` file; unknown for magnet links until the
+    /// client fetches the metadata.
+    #[must_use]
+    pub const fn total_size(&self) -> Option<u64> {
+        self.total_size
     }
 }
 
@@ -175,7 +187,9 @@ fn parse_magnet(uri: &str) -> Result<(InfoHash, Option<String>), DownloadClientE
     Ok((hash.ok_or(DownloadClientError::InvalidTorrent)?, name))
 }
 
-fn parse_torrent_file(bytes: &[u8]) -> Result<(InfoHash, Option<String>), DownloadClientError> {
+type ParsedTorrentFile = (InfoHash, Option<String>, Option<u64>);
+
+fn parse_torrent_file(bytes: &[u8]) -> Result<ParsedTorrentFile, DownloadClientError> {
     if bytes.is_empty() || bytes.len() > MAX_TORRENT_FILE_BYTES {
         return Err(DownloadClientError::InvalidTorrent);
     }
@@ -201,8 +215,25 @@ fn parse_torrent_file(bytes: &[u8]) -> Result<(InfoHash, Option<String>), Downlo
         .and_then(|entry| parser.string_at(entry.value_start).ok())
         .and_then(|value| std::str::from_utf8(value).ok())
         .and_then(display_name);
+    let total_size = declared_size(&mut parser, &info_entries);
     let digest: [u8; 20] = Sha1::digest(info_bytes).into();
-    Ok((InfoHash(digest), name))
+    Ok((InfoHash(digest), name, total_size))
+}
+
+/// `info.length` for single-file torrents, or the sum of `info.files[].length`.
+fn declared_size(parser: &mut Bencode<'_>, info: &Dictionary<'_>) -> Option<u64> {
+    let entry = |key: &[u8]| info.entries.iter().find(|entry| entry.key == key);
+    if let Some(length) = entry(b"length") {
+        return parser.integer_at(length.value_start);
+    }
+    let files = entry(b"files")?;
+    let mut total = 0_u64;
+    for item in parser.list_items(files.value_start)? {
+        let file = parser.dictionary_entries(item).ok()?;
+        let length = file.entries.iter().find(|entry| entry.key == b"length")?;
+        total = total.checked_add(parser.integer_at(length.value_start)?)?;
+    }
+    Some(total)
 }
 
 fn display_name(value: &str) -> Option<String> {
@@ -256,6 +287,33 @@ impl<'bytes> Bencode<'bytes> {
             entries,
             end: position + 1,
         })
+    }
+
+    /// Reads a non-negative integer value.
+    fn integer_at(&self, start: usize) -> Option<u64> {
+        if self.bytes.get(start) != Some(&b'i') {
+            return None;
+        }
+        let rest = self.bytes.get(start + 1..)?;
+        let end = rest.iter().position(|byte| *byte == b'e')?;
+        std::str::from_utf8(&rest[..end]).ok()?.parse().ok()
+    }
+
+    /// Start positions of the values in the list starting at `start`.
+    fn list_items(&mut self, start: usize) -> Option<Vec<usize>> {
+        if self.bytes.get(start) != Some(&b'l') {
+            return None;
+        }
+        let mut position = start + 1;
+        let mut items = Vec::new();
+        while self.bytes.get(position) != Some(&b'e') {
+            if position >= self.bytes.len() {
+                return None;
+            }
+            items.push(position);
+            position = self.skip(position).ok()?;
+        }
+        Some(items)
     }
 
     fn string_at(&self, start: usize) -> Result<&'bytes [u8], DownloadClientError> {
@@ -338,6 +396,21 @@ mod tests {
         let expected: [u8; 20] = Sha1::digest(info).into();
         assert_eq!(identified.info_hash(), InfoHash(expected));
         assert_eq!(identified.name(), Some("Movie.mkv"));
+        assert_eq!(identified.total_size(), Some(12));
+    }
+
+    #[test]
+    fn multi_file_torrent_size_is_the_sum_of_its_files() {
+        let info = b"d5:filesld6:lengthi100e4:pathl5:a.mkveed6:lengthi23e4:pathl5:b.srteee4:name4:Show12:piece lengthi16384e6:pieces20:aaaaaaaaaaaaaaaaaaaae";
+        let identified = IdentifiedTorrent::identify(TorrentSource::File(torrent(info))).unwrap();
+        assert_eq!(identified.total_size(), Some(123));
+        let magnet = "magnet:?xt=urn:btih:c12fe1c06bba254a9dc9f519b335aa7c1367a88a";
+        assert_eq!(
+            IdentifiedTorrent::identify(TorrentSource::Magnet(magnet.into()))
+                .unwrap()
+                .total_size(),
+            None
+        );
     }
 
     #[test]

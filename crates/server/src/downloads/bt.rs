@@ -5,50 +5,79 @@
 //! is removed from the download client together with its data. Files are read straight from the
 //! shared folder without following symbolic links, so per-user visibility never depends on the
 //! filesystem layout.
+//!
+//! Submodules hold the administrator panel (`admin`), quotas (`quota`), streaming including
+//! playback while downloading (`stream`), and traffic statistics (`traffic`).
 
 use std::{
-    io::SeekFrom,
-    path::{Path, PathBuf},
+    collections::HashMap,
+    path::Path,
     sync::Arc,
+    time::{Duration, Instant},
 };
 
 use axum::{
     Json,
-    body::{Body, Bytes},
+    body::Bytes,
     extract::{Path as AxumPath, RawQuery, State},
     http::{HeaderMap, HeaderValue, StatusCode, header},
     response::{IntoResponse, Response},
 };
 use base64::{Engine as _, engine::general_purpose::STANDARD};
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, NaiveDate, Utc};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
 use tjxy_db::{
-    AuthenticatedPrincipal, BtFileRecord, BtMediaKind, BtOwnerRecord, BtPlaybackTicketDraft,
-    BtRepository, BtRepositoryError, BtSettings, BtTorrentRecord, BtTorrentState,
-    DownloadClientRepository, DownloadTaskProgress, DownloadTaskRepository, LibraryRepository,
+    AuthenticatedPrincipal, BtFileRecord, BtMediaKind, BtPlaybackTicketDraft, BtPosition,
+    BtRepository, BtRepositoryError, BtTorrentRecord, BtTorrentState, BtTransfer,
+    DownloadClientRecord, DownloadClientRepository, DownloadTaskProgress, DownloadTaskRepository,
     NewBtFile, NewBtTorrent,
 };
 use tjxy_download_client::{
-    AddOutcome, DownloadClientError, IdentifiedTorrent, InfoHash, TorrentSource, TorrentStatus,
+    AddOutcome, DownloadClient, DownloadClientError, IdentifiedTorrent, InfoHash, TorrentContent,
+    TorrentSource, TorrentStatus, TransferLimits,
 };
-use tokio::io::{AsyncReadExt as _, AsyncSeekExt as _};
-use tokio_util::io::ReaderStream;
 use uuid::Uuid;
 
 use super::{
     DownloadService, DownloadServiceError, MISSING_GRACE, basis_points, client_save_path,
     json_body, no_store, problem, same_path,
 };
-use crate::{AppState, auth, stream};
+use crate::{AppState, auth};
+
+macro_rules! service_or_return {
+    ($expression:expr) => {
+        match $expression.await {
+            Ok(value) => value,
+            Err(response) => return no_store(response),
+        }
+    };
+}
+
+mod admin;
+mod quota;
+mod stream;
+mod traffic;
+
+pub(crate) use admin::{
+    admin_access, admin_delete_orphan, admin_files, admin_limits, admin_list, admin_orphans,
+    admin_overview, admin_pause, admin_remove, admin_remove_owner, admin_resume,
+    admin_save_settings, admin_save_user, admin_set_access, admin_settings, admin_traffic,
+    admin_user, admin_users,
+};
+pub(crate) use stream::{stream_get, stream_head};
 
 const TORRENT_LIST_LIMIT: u64 = 200;
-const ADMIN_LIST_LIMIT: u64 = 500;
 /// Files beyond this many in one torrent are not listed.
 const MAX_LISTED_FILES: usize = 5_000;
 const MAX_FOLDER_DEPTH: usize = 16;
 const TICKET_LIFETIME: chrono::Duration = chrono::Duration::hours(6);
-const MAX_ROOT_PATH_CHARS: usize = 1024;
+/// How long a piece map read from the client is reused.
+const CONTENT_CACHE_AGE: Duration = Duration::from_secs(2);
+/// Cached piece maps older than this are dropped.
+const CONTENT_CACHE_EVICT: Duration = Duration::from_secs(60);
+/// Playback past this share of the duration counts as watched.
+const PLAYED_PERCENT: i64 = 95;
 
 const VIDEO_EXTENSIONS: &[(&str, &str)] = &[
     ("mp4", "video/mp4"),
@@ -72,6 +101,18 @@ const AUDIO_EXTENSIONS: &[(&str, &str)] = &[
     ("wav", "audio/wav"),
 ];
 
+/// When a piece map was read and what it held (`None` when the client had none).
+type CachedContent = (Instant, Option<Arc<TorrentContent>>);
+
+/// Short-lived BT state that is not worth persisting.
+#[derive(Default)]
+pub(crate) struct BtRuntime {
+    /// Recently read piece maps by torrent id.
+    content: tokio::sync::Mutex<HashMap<Uuid, CachedContent>>,
+    /// UTC day the traffic table was last pruned.
+    pruned_on: std::sync::Mutex<Option<NaiveDate>>,
+}
+
 pub(crate) struct AddedBtTorrent {
     torrent: BtTorrentRecord,
     duplicate: bool,
@@ -80,13 +121,17 @@ pub(crate) struct AddedBtTorrent {
 pub(crate) struct IssuedBtTicket {
     secret: String,
     expires_at: DateTime<Utc>,
+    /// For a torrent still downloading: whether the client accepted sequential download.
+    sequential: Option<bool>,
 }
 
-struct OpenedBtFile {
-    file: tokio::fs::File,
-    size: u64,
-    etag: String,
-    content_type: &'static str,
+/// A file with how much of it is on disk.
+pub(crate) struct BtFileView {
+    record: BtFileRecord,
+    /// Bytes downloaded, not necessarily contiguous.
+    completed: i64,
+    /// Bytes from the start of the file that can be played now.
+    available: i64,
 }
 
 impl DownloadService {
@@ -133,7 +178,7 @@ impl DownloadService {
     }
 
     /// Adds a torrent to this user's space. A torrent another user already submitted is shared
-    /// instead of being sent to the client again.
+    /// instead of being sent to the client again. Both count against the user's quota.
     pub(crate) async fn bt_add(
         &self,
         principal: &AuthenticatedPrincipal,
@@ -147,9 +192,23 @@ impl DownloadService {
             .ok_or(DownloadServiceError::BtNotConfigured)?;
         let torrent = IdentifiedTorrent::identify(source)?;
         let hash = torrent.info_hash();
-        if let Some(added) = self.share_existing(&hash, user_id).await? {
-            return Ok(added);
+        if let Some(existing) = self.bt().find_by_hash(&hash.to_hex()).await? {
+            if self.bt().owned(user_id, existing.id).await?.is_none() {
+                self.check_quota(
+                    principal,
+                    (existing.total_size > 0).then_some(existing.total_size),
+                    existing.state == BtTorrentState::Downloading && !existing.paused,
+                )
+                .await?;
+            }
+            if let Some(added) = self.share_existing(&hash, user_id).await? {
+                return Ok(added);
+            }
         }
+        let declared_size = torrent
+            .total_size()
+            .map(|size| i64::try_from(size).unwrap_or(i64::MAX));
+        self.check_quota(principal, declared_size, true).await?;
 
         let client_record = DownloadClientRepository::new(&self.database)
             .get(settings.client_id)
@@ -177,6 +236,21 @@ impl DownloadService {
                 return Err(DownloadServiceError::AlreadyInOtherFolder);
             }
         }
+        let limits = TransferLimits {
+            download: settings
+                .defaults
+                .download_limit
+                .and_then(|limit| u64::try_from(limit).ok()),
+            upload: settings
+                .defaults
+                .upload_limit
+                .and_then(|limit| u64::try_from(limit).ok()),
+        };
+        if limits != TransferLimits::default()
+            && let Err(error) = client.set_limits(hash, limits).await
+        {
+            tracing::warn!(error = %error, "Default BT speed limits could not be applied");
+        }
         let name = torrent.name().map_or_else(|| hash.to_hex(), str::to_owned);
         match self
             .bt()
@@ -186,6 +260,9 @@ impl DownloadService {
                     info_hash: hash.to_hex(),
                     root_path: settings.root_path.clone(),
                     name,
+                    total_size: declared_size.unwrap_or(0),
+                    download_limit: settings.defaults.download_limit,
+                    upload_limit: settings.defaults.upload_limit,
                 },
                 user_id,
             )
@@ -240,15 +317,161 @@ impl DownloadService {
         &self,
         principal: &AuthenticatedPrincipal,
         torrent_id: Uuid,
-    ) -> Result<(BtTorrentRecord, Vec<BtFileRecord>), DownloadServiceError> {
+    ) -> Result<(BtTorrentRecord, Vec<BtFileView>, HashMap<Uuid, BtPosition>), DownloadServiceError>
+    {
         let user_id = self.require_access(principal).await?;
         let repository = self.bt();
         let torrent = repository
             .owned(user_id, torrent_id)
             .await?
             .ok_or(DownloadServiceError::NotFound)?;
-        let files = repository.files(torrent.id).await?;
-        Ok((torrent, files))
+        let files = self.file_views(&torrent).await?;
+        let positions = repository
+            .positions(user_id, torrent.id)
+            .await?
+            .into_iter()
+            .map(|position| (position.file_id, position))
+            .collect();
+        Ok((torrent, files, positions))
+    }
+
+    /// Files with on-disk progress. While downloading, the client's file list is recorded the
+    /// first time it is known so files can be played before the torrent finishes.
+    async fn file_views(
+        &self,
+        torrent: &BtTorrentRecord,
+    ) -> Result<Vec<BtFileView>, DownloadServiceError> {
+        let repository = self.bt();
+        let mut files = repository.files(torrent.id).await?;
+        if torrent.state != BtTorrentState::Downloading {
+            return Ok(files
+                .into_iter()
+                .map(|record| BtFileView {
+                    completed: record.size,
+                    available: record.size,
+                    record,
+                })
+                .collect());
+        }
+        let content = self.torrent_content(torrent, CONTENT_CACHE_AGE).await;
+        if files.is_empty()
+            && let Some(content) = &content
+        {
+            repository
+                .sync_files(torrent.id, &client_files(content))
+                .await?;
+            files = repository.files(torrent.id).await?;
+        }
+        let progress = content
+            .as_deref()
+            .map(|content| {
+                content
+                    .files
+                    .iter()
+                    .map(|file| {
+                        (
+                            file.path.as_str(),
+                            (file.completed, content.readable_prefix(file)),
+                        )
+                    })
+                    .collect::<HashMap<_, _>>()
+            })
+            .unwrap_or_default();
+        Ok(files
+            .into_iter()
+            .map(|record| {
+                let (completed, available) = progress
+                    .get(record.relative_path.as_str())
+                    .copied()
+                    .unwrap_or((0, 0));
+                BtFileView {
+                    completed: i64::try_from(completed).unwrap_or(i64::MAX),
+                    available: i64::try_from(available).unwrap_or(i64::MAX),
+                    record,
+                }
+            })
+            .collect())
+    }
+
+    /// Piece map of a downloading torrent, reused for `max_age`. Failures are logged and read
+    /// as "nothing known yet" so playback simply waits.
+    async fn torrent_content(
+        &self,
+        torrent: &BtTorrentRecord,
+        max_age: Duration,
+    ) -> Option<Arc<TorrentContent>> {
+        {
+            let cache = self.bt_runtime.content.lock().await;
+            if let Some((read_at, content)) = cache.get(&torrent.id)
+                && read_at.elapsed() < max_age
+            {
+                return content.clone();
+            }
+        }
+        let fetched = async {
+            let client = self.client_for(torrent).await?;
+            Ok::<_, DownloadServiceError>(
+                client
+                    .content(InfoHash::from_hex(&torrent.info_hash)?)
+                    .await?,
+            )
+        }
+        .await;
+        let content = match fetched {
+            Ok(content) => content.map(Arc::new),
+            Err(error) => {
+                tracing::debug!(torrent_id = %torrent.id, error = %error, "BT piece map unavailable");
+                None
+            }
+        };
+        let mut cache = self.bt_runtime.content.lock().await;
+        cache.retain(|_, (read_at, _)| read_at.elapsed() < CONTENT_CACHE_EVICT);
+        cache.insert(torrent.id, (Instant::now(), content.clone()));
+        content
+    }
+
+    async fn client_for(
+        &self,
+        torrent: &BtTorrentRecord,
+    ) -> Result<Arc<dyn DownloadClient>, DownloadServiceError> {
+        let record: DownloadClientRecord = DownloadClientRepository::new(&self.database)
+            .get(torrent.client_id)
+            .await?
+            .ok_or(DownloadServiceError::NotFound)?;
+        if !record.draft().enabled {
+            return Err(DownloadServiceError::ClientDisabled);
+        }
+        self.session(&record).await
+    }
+
+    /// Asks the client to download a torrent in order so it can be played while downloading.
+    /// Returns whether the client supports it, or `None` when the client could not be asked.
+    async fn enable_sequential(&self, torrent: &BtTorrentRecord) -> Option<bool> {
+        if torrent.sequential {
+            return Some(true);
+        }
+        let outcome = async {
+            let client = self.client_for(torrent).await?;
+            Ok::<_, DownloadServiceError>(
+                client
+                    .set_sequential(InfoHash::from_hex(&torrent.info_hash)?, true)
+                    .await?,
+            )
+        }
+        .await;
+        match outcome {
+            Ok(true) => {
+                if let Err(error) = self.bt().set_sequential(torrent.id, true).await {
+                    tracing::warn!(torrent_id = %torrent.id, error = %error, "BT sequential flag not recorded");
+                }
+                Some(true)
+            }
+            Ok(false) => Some(false),
+            Err(error) => {
+                tracing::warn!(torrent_id = %torrent.id, error = %error, "BT sequential download could not be enabled");
+                None
+            }
+        }
     }
 
     pub(crate) async fn bt_issue_ticket(
@@ -261,12 +484,17 @@ impl DownloadService {
             .session_id()
             .ok_or(DownloadServiceError::BtAccessDenied)?;
         let repository = self.bt();
-        let Some((file, _)) = repository.owned_file(user_id, file_id).await? else {
+        let Some((file, torrent)) = repository.owned_file(user_id, file_id).await? else {
             return Err(DownloadServiceError::NotFound);
         };
         if file.media_kind == BtMediaKind::Other {
             return Err(DownloadServiceError::InvalidInput);
         }
+        let sequential = if torrent.state == BtTorrentState::Downloading {
+            self.enable_sequential(&torrent).await
+        } else {
+            None
+        };
         let secret = new_ticket_secret();
         let now = Utc::now();
         let expires_at = now + TICKET_LIFETIME;
@@ -281,144 +509,50 @@ impl DownloadService {
                 created_at: now,
             })
             .await?;
-        Ok(IssuedBtTicket { secret, expires_at })
-    }
-
-    async fn bt_open(
-        &self,
-        user_id: Uuid,
-        file_id: Uuid,
-    ) -> Result<Option<OpenedBtFile>, DownloadServiceError> {
-        let Some((file, torrent)) = self.bt().owned_file(user_id, file_id).await? else {
-            return Ok(None);
-        };
-        let folder = Path::new(&torrent.root_path).join(&torrent.info_hash);
-        let relative = PathBuf::from(&file.relative_path);
-        let opened = tokio::task::spawn_blocking(move || {
-            let file = tjxy_storage_filesystem::open_file_beneath(&folder, &relative)?;
-            let metadata = file.metadata()?;
-            Ok::<_, std::io::Error>((file, metadata))
+        Ok(IssuedBtTicket {
+            secret,
+            expires_at,
+            sequential,
         })
-        .await
-        .map_err(|_| DownloadServiceError::BtFileUnavailable)?;
-        let Ok((handle, metadata)) = opened else {
-            return Err(DownloadServiceError::BtFileUnavailable);
-        };
-        let modified = metadata
-            .modified()
-            .ok()
-            .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
-            .map_or(0, |duration| duration.as_secs());
-        Ok(Some(OpenedBtFile {
-            file: tokio::fs::File::from_std(handle),
-            size: metadata.len(),
-            etag: format!("\"{}-{}-{modified}\"", file.id.simple(), metadata.len()),
-            content_type: content_type(&file.relative_path),
-        }))
     }
 
-    // ----- administrator -----
-
-    pub(crate) async fn bt_settings(&self) -> Result<Option<BtSettings>, DownloadServiceError> {
-        Ok(self.bt().settings().await?)
-    }
-
-    pub(crate) async fn bt_save_settings(
+    pub(crate) async fn bt_position(
         &self,
-        client_id: Uuid,
-        root_path: &str,
-        revision: Option<i64>,
-    ) -> Result<BtSettings, DownloadServiceError> {
-        let client = DownloadClientRepository::new(&self.database)
-            .get(client_id)
-            .await?
-            .ok_or(DownloadServiceError::NotFound)?;
-        let root = self.validated_root(root_path).await?;
-        // The downloader's path mapping must cover the folder, or every submission would fail.
-        client_save_path(
-            client.draft(),
-            &Path::new(&root).join("0000000000000000000000000000000000000000"),
-        )
-        .map_err(|_| DownloadServiceError::BtRootOutsideMapping)?;
-        Ok(self.bt().save_settings(client_id, &root, revision).await?)
-    }
-
-    /// The BT folder must be an existing absolute directory that neither contains nor sits
-    /// inside a library folder, so BT content can never be scanned into a library.
-    async fn validated_root(&self, root_path: &str) -> Result<String, DownloadServiceError> {
-        let trimmed = root_path.trim();
-        if trimmed.is_empty()
-            || trimmed.chars().count() > MAX_ROOT_PATH_CHARS
-            || trimmed.chars().any(char::is_control)
-            || !Path::new(trimmed).is_absolute()
-        {
-            return Err(DownloadServiceError::BtInvalidRoot);
-        }
-        let canonical = tokio::fs::canonicalize(trimmed)
-            .await
-            .map_err(|_| DownloadServiceError::BtInvalidRoot)?;
-        if !tokio::fs::metadata(&canonical)
-            .await
-            .is_ok_and(|metadata| metadata.is_dir())
-        {
-            return Err(DownloadServiceError::BtInvalidRoot);
-        }
-        let roots = LibraryRepository::new(&self.database)
-            .active_filesystem_roots()
-            .await
-            .map_err(|_| DownloadServiceError::BtInvalidRoot)?;
-        for library_root in roots {
-            let library_path = tokio::fs::canonicalize(library_root.root_path())
-                .await
-                .unwrap_or_else(|_| PathBuf::from(library_root.root_path()));
-            if canonical.starts_with(&library_path) || library_path.starts_with(&canonical) {
-                return Err(DownloadServiceError::BtRootOverlapsLibrary);
-            }
-        }
-        canonical
-            .to_str()
-            .map(str::to_owned)
-            .ok_or(DownloadServiceError::BtInvalidRoot)
-    }
-
-    pub(crate) async fn bt_admin_list(
-        &self,
-    ) -> Result<(Vec<BtTorrentRecord>, Vec<BtOwnerRecord>), DownloadServiceError> {
+        principal: &AuthenticatedPrincipal,
+        file_id: Uuid,
+    ) -> Result<Option<BtPosition>, DownloadServiceError> {
+        let user_id = self.require_access(principal).await?;
         let repository = self.bt();
-        Ok((
-            repository.list_all(ADMIN_LIST_LIMIT).await?,
-            repository.owners().await?,
-        ))
-    }
-
-    pub(crate) async fn bt_admin_remove(
-        &self,
-        torrent_id: Uuid,
-    ) -> Result<(), DownloadServiceError> {
-        let repository = self.bt();
-        if repository.get(torrent_id).await?.is_none() {
+        if repository.owned_file(user_id, file_id).await?.is_none() {
             return Err(DownloadServiceError::NotFound);
         }
-        repository.remove_all_owners(torrent_id).await?;
-        self.reap_unowned(torrent_id).await;
-        Ok(())
+        Ok(repository.position(user_id, file_id).await?)
     }
 
-    pub(crate) async fn bt_user_access(&self, user_id: Uuid) -> Result<bool, DownloadServiceError> {
-        Ok(self.bt().has_access(user_id).await?)
-    }
-
-    pub(crate) async fn bt_set_user_access(
+    /// Saves where this user stopped. Past 95% of the duration the file counts as watched and
+    /// the next playback starts from the beginning.
+    pub(crate) async fn bt_save_position(
         &self,
-        user_id: Uuid,
-        enabled: bool,
-    ) -> Result<(), DownloadServiceError> {
-        Ok(self.bt().set_access(user_id, enabled).await?)
+        principal: &AuthenticatedPrincipal,
+        file_id: Uuid,
+        position_ticks: i64,
+        duration_ticks: Option<i64>,
+    ) -> Result<BtPosition, DownloadServiceError> {
+        let user_id = self.require_access(principal).await?;
+        let repository = self.bt();
+        if repository.owned_file(user_id, file_id).await?.is_none() {
+            return Err(DownloadServiceError::NotFound);
+        }
+        let (position_ticks, played) = settle_position(position_ticks, duration_ticks);
+        Ok(repository
+            .save_position(user_id, file_id, position_ticks, duration_ticks, played)
+            .await?)
     }
 
     // ----- monitor -----
 
-    /// One BT monitor pass: removes unowned torrents, then tracks downloading ones.
+    /// One BT monitor pass: removes unowned torrents, tracks downloading ones, and records
+    /// transfer totals of downloading and seeding torrents.
     pub(super) async fn poll_bt_once(&self) -> Result<(), DownloadServiceError> {
         let repository = self.bt();
         for id in repository.unowned_ids().await? {
@@ -427,27 +561,27 @@ impl DownloadService {
         for torrent in repository.in_state(BtTorrentState::Removing).await? {
             self.remove_from_client(&torrent).await;
         }
-        let mut by_client = std::collections::HashMap::<Uuid, Vec<BtTorrentRecord>>::new();
-        for torrent in repository.in_state(BtTorrentState::Downloading).await? {
-            by_client
-                .entry(torrent.client_id)
-                .or_default()
-                .push(torrent);
+        let mut by_client = HashMap::<Uuid, Vec<BtTorrentRecord>>::new();
+        for state in [BtTorrentState::Downloading, BtTorrentState::Completed] {
+            for torrent in repository.in_state(state).await? {
+                by_client
+                    .entry(torrent.client_id)
+                    .or_default()
+                    .push(torrent);
+            }
         }
         let clients = DownloadClientRepository::new(&self.database);
+        let (mut downloaded, mut uploaded) = (0_i64, 0_i64);
         for (client_id, torrents) in by_client {
-            let Some(record) = clients.get(client_id).await? else {
-                repository
-                    .flag_client_problem(client_id, problem::CLIENT_DISABLED)
-                    .await?;
-                continue;
+            let record = match clients.get(client_id).await? {
+                Some(record) if record.draft().enabled => record,
+                _ => {
+                    repository
+                        .flag_client_problem(client_id, problem::CLIENT_DISABLED)
+                        .await?;
+                    continue;
+                }
             };
-            if !record.draft().enabled {
-                repository
-                    .flag_client_problem(client_id, problem::CLIENT_DISABLED)
-                    .await?;
-                continue;
-            }
             let hashes = torrents
                 .iter()
                 .filter_map(|torrent| InfoHash::from_hex(&torrent.info_hash).ok())
@@ -460,14 +594,31 @@ impl DownloadService {
                 }
             };
             for torrent in torrents {
-                if let Err(error) = self
-                    .apply_bt_status(&torrent, statuses.get(&torrent.info_hash))
-                    .await
+                let status = statuses.get(&torrent.info_hash);
+                if let Some(status) = status {
+                    match repository
+                        .record_transfer(torrent.id, &transfer(status))
+                        .await
+                    {
+                        Ok(Some((down, up))) => {
+                            downloaded = downloaded.saturating_add(down);
+                            uploaded = uploaded.saturating_add(up);
+                        }
+                        Ok(None) => {}
+                        Err(error) => {
+                            tracing::warn!(torrent_id = %torrent.id, error = %error, "BT transfer totals not recorded");
+                        }
+                    }
+                }
+                if torrent.state == BtTorrentState::Downloading
+                    && let Err(error) = self.apply_bt_status(&torrent, status).await
                 {
                     tracing::warn!(torrent_id = %torrent.id, error = %error, "BT torrent update failed");
                 }
             }
         }
+        self.record_site_traffic(downloaded, uploaded).await;
+        self.prune_traffic_daily().await;
         Ok(())
     }
 
@@ -550,6 +701,7 @@ impl DownloadService {
         if status.complete {
             return self.complete_bt(torrent).await;
         }
+        let total_size = i64::try_from(status.total_size).unwrap_or(i64::MAX);
         repository
             .record_progress(
                 torrent.id,
@@ -558,11 +710,24 @@ impl DownloadService {
                     client_state: Some(status.client_state.clone()),
                     progress_basis_points: basis_points(status.progress),
                     download_rate: i64::try_from(status.download_rate).unwrap_or(i64::MAX),
-                    total_size: i64::try_from(status.total_size).unwrap_or(i64::MAX),
+                    total_size,
                     problem: status.errored.then(|| problem::TORRENT_ERROR.to_owned()),
                 },
             )
             .await?;
+        if total_size > 0 {
+            if torrent.total_size == 0 {
+                // A magnet link's size just became known.
+                self.flag_over_quota(torrent.id).await?;
+            }
+            if repository.files(torrent.id).await?.is_empty()
+                && let Some(content) = self.torrent_content(torrent, CONTENT_CACHE_AGE).await
+            {
+                repository
+                    .sync_files(torrent.id, &client_files(&content))
+                    .await?;
+            }
+        }
         Ok(())
     }
 
@@ -591,6 +756,57 @@ impl DownloadService {
         }
         Ok(())
     }
+}
+
+fn transfer(status: &TorrentStatus) -> BtTransfer {
+    let clamp = |value: u64| i64::try_from(value).unwrap_or(i64::MAX);
+    BtTransfer {
+        download_rate: clamp(status.download_rate),
+        upload_rate: clamp(status.upload_rate),
+        downloaded_total: clamp(status.downloaded_total),
+        uploaded_total: clamp(status.uploaded_total),
+    }
+}
+
+/// Splits a playback report into the stored position and the "watched" flag.
+fn settle_position(position_ticks: i64, duration_ticks: Option<i64>) -> (i64, bool) {
+    match duration_ticks {
+        Some(duration)
+            if duration > 0
+                && i128::from(position_ticks) * 100
+                    >= i128::from(duration) * i128::from(PLAYED_PERCENT) =>
+        {
+            (0, true)
+        }
+        _ => (position_ticks, false),
+    }
+}
+
+/// The client's file list as BT file rows, skipping paths that could escape the folder.
+fn client_files(content: &TorrentContent) -> Vec<NewBtFile> {
+    let mut files = content
+        .files
+        .iter()
+        .filter(|file| safe_relative(&file.path))
+        .map(|file| NewBtFile {
+            media_kind: media_kind(&file.path),
+            size: i64::try_from(file.size).unwrap_or(i64::MAX),
+            relative_path: file.path.clone(),
+        })
+        .collect::<Vec<_>>();
+    files.sort_by(|left, right| left.relative_path.cmp(&right.relative_path));
+    files.truncate(MAX_LISTED_FILES);
+    files
+}
+
+fn safe_relative(path: &str) -> bool {
+    !path.is_empty()
+        && !path.starts_with('/')
+        && !path.contains('\\')
+        && !path.chars().any(char::is_control)
+        && path
+            .split('/')
+            .all(|part| !part.is_empty() && part != "." && part != "..")
 }
 
 /// Lists regular files below a completed torrent folder, skipping symbolic links and anything
@@ -701,16 +917,9 @@ struct AddBtRequest {
 
 #[derive(Deserialize)]
 #[serde(rename_all = "PascalCase", deny_unknown_fields)]
-struct SettingsRequest {
-    client_id: Uuid,
-    root_path: String,
-    revision: Option<i64>,
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "PascalCase", deny_unknown_fields)]
-struct AccessRequest {
-    enabled: bool,
+struct PositionRequest {
+    position_ticks: i64,
+    duration_ticks: Option<i64>,
 }
 
 #[derive(Serialize)]
@@ -730,6 +939,8 @@ struct TorrentDto {
     progress: f64,
     download_rate: i64,
     total_size: i64,
+    paused: bool,
+    over_quota: bool,
     created_at: DateTime<Utc>,
     completed_at: Option<DateTime<Utc>>,
 }
@@ -749,11 +960,26 @@ struct AddedDto {
 
 #[derive(Serialize)]
 #[serde(rename_all = "PascalCase")]
+struct PositionDto {
+    position_ticks: i64,
+    duration_ticks: Option<i64>,
+    played: bool,
+    updated_at: DateTime<Utc>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "PascalCase")]
 struct FileDto {
     id: Uuid,
     path: String,
     size: i64,
     media_kind: &'static str,
+    /// Bytes downloaded so far.
+    completed: i64,
+    /// Bytes from the start of the file that can be played now.
+    available: i64,
+    playable: bool,
+    position: Option<PositionDto>,
 }
 
 #[derive(Serialize)]
@@ -768,50 +994,8 @@ struct FilesDto {
 struct TicketDto {
     stream_url: String,
     expires_at: DateTime<Utc>,
-}
-
-#[derive(Serialize)]
-#[serde(rename_all = "PascalCase")]
-struct SettingsDto {
-    client_id: Uuid,
-    root_path: String,
-    revision: i64,
-}
-
-#[derive(Serialize)]
-#[serde(rename_all = "PascalCase")]
-struct SettingsEnvelopeDto {
-    settings: Option<SettingsDto>,
-    encryption_available: bool,
-}
-
-#[derive(Serialize)]
-#[serde(rename_all = "PascalCase")]
-struct OwnerDto {
-    user_id: Uuid,
-    username: String,
-}
-
-#[derive(Serialize)]
-#[serde(rename_all = "PascalCase")]
-struct AdminTorrentDto {
-    #[serde(flatten)]
-    torrent: TorrentDto,
-    info_hash: String,
-    client_id: Uuid,
-    owners: Vec<OwnerDto>,
-}
-
-#[derive(Serialize)]
-#[serde(rename_all = "PascalCase")]
-struct AdminTorrentListDto {
-    items: Vec<AdminTorrentDto>,
-}
-
-#[derive(Serialize)]
-#[serde(rename_all = "PascalCase")]
-struct AccessDto {
-    enabled: bool,
+    /// Present while the torrent downloads: whether in-order download is active.
+    sequential_download: Option<bool>,
 }
 
 #[derive(Serialize)]
@@ -829,16 +1013,37 @@ fn torrent_dto(torrent: &BtTorrentRecord) -> TorrentDto {
         progress: f64::from(torrent.progress_basis_points) / 10_000.0,
         download_rate: torrent.download_rate,
         total_size: torrent.total_size,
+        paused: torrent.paused,
+        over_quota: torrent.over_quota,
         created_at: torrent.created_at,
         completed_at: torrent.completed_at,
     }
 }
 
-fn settings_dto(settings: BtSettings) -> SettingsDto {
-    SettingsDto {
-        client_id: settings.client_id,
-        root_path: settings.root_path,
-        revision: settings.revision,
+fn position_dto(position: &BtPosition) -> PositionDto {
+    PositionDto {
+        position_ticks: position.position_ticks,
+        duration_ticks: position.duration_ticks,
+        played: position.played,
+        updated_at: position.updated_at,
+    }
+}
+
+fn file_dto(torrent: &BtTorrentRecord, view: BtFileView, position: Option<&BtPosition>) -> FileDto {
+    let media = view.record.media_kind != BtMediaKind::Other;
+    FileDto {
+        id: view.record.id,
+        playable: media
+            && matches!(
+                torrent.state,
+                BtTorrentState::Completed | BtTorrentState::Downloading
+            ),
+        media_kind: view.record.media_kind.as_str(),
+        size: view.record.size,
+        path: view.record.relative_path,
+        completed: view.completed,
+        available: view.available,
+        position: position.map(position_dto),
     }
 }
 
@@ -853,27 +1058,6 @@ async fn user_service(
         .clone()
         .ok_or_else(|| StatusCode::SERVICE_UNAVAILABLE.into_response())?;
     Ok((service, principal))
-}
-
-async fn admin_service(
-    state: &AppState,
-    headers: &HeaderMap,
-    query: Option<&str>,
-) -> Result<Arc<DownloadService>, Response> {
-    auth::authenticated_administrator(state, headers, query).await?;
-    state
-        .downloads
-        .clone()
-        .ok_or_else(|| StatusCode::SERVICE_UNAVAILABLE.into_response())
-}
-
-macro_rules! service_or_return {
-    ($expression:expr) => {
-        match $expression.await {
-            Ok(value) => value,
-            Err(response) => return no_store(response),
-        }
-    };
 }
 
 pub(crate) async fn status(
@@ -967,17 +1151,15 @@ pub(crate) async fn files(
 ) -> Response {
     let (service, principal) = service_or_return!(user_service(&state, &headers, query.as_deref()));
     no_store(match service.bt_files(&principal, id).await {
-        Ok((torrent, files)) => Json(FilesDto {
-            torrent: torrent_dto(&torrent),
+        Ok((torrent, files, positions)) => Json(FilesDto {
             items: files
                 .into_iter()
-                .map(|file| FileDto {
-                    id: file.id,
-                    path: file.relative_path,
-                    size: file.size,
-                    media_kind: file.media_kind.as_str(),
+                .map(|view| {
+                    let position = positions.get(&view.record.id);
+                    file_dto(&torrent, view, position)
                 })
                 .collect(),
+            torrent: torrent_dto(&torrent),
         })
         .into_response(),
         Err(error) => bt_error_response(&error),
@@ -998,6 +1180,7 @@ pub(crate) async fn issue_ticket(
                 ticket.secret
             ),
             expires_at: ticket.expires_at,
+            sequential_download: ticket.sequential,
         })
         .into_response(),
         Err(error) => bt_error_response(&error),
@@ -1009,248 +1192,61 @@ pub(crate) async fn issue_ticket(
     no_store(response)
 }
 
-pub(crate) async fn stream_get(
+pub(crate) async fn get_position(
     State(state): State<AppState>,
     headers: HeaderMap,
     RawQuery(query): RawQuery,
     AxumPath(file_id): AxumPath<Uuid>,
 ) -> Response {
-    serve(state, headers, query, file_id, false).await
-}
-
-pub(crate) async fn stream_head(
-    State(state): State<AppState>,
-    headers: HeaderMap,
-    RawQuery(query): RawQuery,
-    AxumPath(file_id): AxumPath<Uuid>,
-) -> Response {
-    serve(state, headers, query, file_id, true).await
-}
-
-async fn serve(
-    state: AppState,
-    headers: HeaderMap,
-    raw_query: Option<String>,
-    file_id: Uuid,
-    head_only: bool,
-) -> Response {
-    let Some(service) = state.downloads.clone() else {
-        return StatusCode::SERVICE_UNAVAILABLE.into_response();
-    };
-    let Ok(mut query) = auth::request_query(raw_query.as_deref()) else {
-        return StatusCode::BAD_REQUEST.into_response();
-    };
-    let user_id = if let Some(ticket) = query.remove("PlaybackTicket") {
-        let digest: [u8; 32] = Sha256::digest(ticket.as_bytes()).into();
-        match BtRepository::new(&service.database)
-            .authorize_ticket(&digest, Utc::now(), file_id)
-            .await
-        {
-            Ok(Some(user_id)) => user_id,
-            Ok(None) => return StatusCode::UNAUTHORIZED.into_response(),
-            Err(error) => return bt_error_response(&error.into()),
-        }
-    } else {
-        let principal =
-            match auth::authenticated_principal(&state, &headers, raw_query.as_deref()).await {
-                Ok(principal) => principal,
-                Err(response) => return response,
-            };
-        match service.require_access(&principal).await {
-            Ok(user_id) => user_id,
-            Err(error) => return bt_error_response(&error),
-        }
-    };
-    let opened = match service.bt_open(user_id, file_id).await {
-        Ok(Some(opened)) => opened,
-        Ok(None) => return StatusCode::NOT_FOUND.into_response(),
-        Err(error) => return bt_error_response(&error),
-    };
-    respond_with_range(opened, &headers, head_only).await
-}
-
-async fn respond_with_range(
-    opened: OpenedBtFile,
-    headers: &HeaderMap,
-    head_only: bool,
-) -> Response {
-    let OpenedBtFile {
-        mut file,
-        size,
-        etag,
-        content_type,
-    } = opened;
-    let use_range = headers
-        .get(header::IF_RANGE)
-        .is_none_or(|value| value.as_bytes() == etag.as_bytes());
-    if size == 0 {
-        if use_range && headers.contains_key(header::RANGE) {
-            return stream::unsatisfied(0);
-        }
-        return stream::build_response(StatusCode::OK, 0, &etag, content_type, None, Body::empty());
-    }
-    let selected = if use_range {
-        match stream::requested_range(headers, size) {
-            Ok(range) => range,
-            Err(()) => return stream::unsatisfied(size),
-        }
-    } else {
-        None
-    };
-    let (start, end_exclusive, status) = selected
-        .map_or((0, size, StatusCode::OK), |(start, end)| {
-            (start, end, StatusCode::PARTIAL_CONTENT)
-        });
-    let length = end_exclusive - start;
-    let content_range = (status == StatusCode::PARTIAL_CONTENT)
-        .then(|| format!("bytes {start}-{}/{size}", end_exclusive - 1));
-    if head_only {
-        return stream::build_response(
-            status,
-            length,
-            &etag,
-            content_type,
-            content_range.as_deref(),
-            Body::empty(),
-        );
-    }
-    if file.seek(SeekFrom::Start(start)).await.is_err() {
-        return StatusCode::SERVICE_UNAVAILABLE.into_response();
-    }
-    stream::build_response(
-        status,
-        length,
-        &etag,
-        content_type,
-        content_range.as_deref(),
-        Body::from_stream(ReaderStream::new(file.take(length))),
-    )
-}
-
-pub(crate) async fn admin_settings(
-    State(state): State<AppState>,
-    headers: HeaderMap,
-    RawQuery(query): RawQuery,
-) -> Response {
-    let service = service_or_return!(admin_service(&state, &headers, query.as_deref()));
-    no_store(match service.bt_settings().await {
-        Ok(settings) => Json(SettingsEnvelopeDto {
-            settings: settings.map(settings_dto),
-            encryption_available: service.encryption_available(),
-        })
-        .into_response(),
+    let (service, principal) = service_or_return!(user_service(&state, &headers, query.as_deref()));
+    no_store(match service.bt_position(&principal, file_id).await {
+        Ok(Some(position)) => Json(position_dto(&position)).into_response(),
+        Ok(None) => StatusCode::NO_CONTENT.into_response(),
         Err(error) => bt_error_response(&error),
     })
 }
 
-pub(crate) async fn admin_save_settings(
+pub(crate) async fn save_position(
     State(state): State<AppState>,
     headers: HeaderMap,
     RawQuery(query): RawQuery,
+    AxumPath(file_id): AxumPath<Uuid>,
     body: Bytes,
 ) -> Response {
-    let service = service_or_return!(admin_service(&state, &headers, query.as_deref()));
-    let request: SettingsRequest = match json_body(&headers, &body) {
+    let (service, principal) = service_or_return!(user_service(&state, &headers, query.as_deref()));
+    let request: PositionRequest = match json_body(&headers, &body) {
         Ok(request) => request,
         Err(status) => return no_store(status.into_response()),
     };
     no_store(
         match service
-            .bt_save_settings(request.client_id, &request.root_path, request.revision)
+            .bt_save_position(
+                &principal,
+                file_id,
+                request.position_ticks,
+                request.duration_ticks,
+            )
             .await
         {
-            Ok(settings) => Json(settings_dto(settings)).into_response(),
+            Ok(position) => Json(position_dto(&position)).into_response(),
             Err(error) => bt_error_response(&error),
         },
     )
 }
 
-pub(crate) async fn admin_list(
-    State(state): State<AppState>,
-    headers: HeaderMap,
-    RawQuery(query): RawQuery,
-) -> Response {
-    let service = service_or_return!(admin_service(&state, &headers, query.as_deref()));
-    no_store(match service.bt_admin_list().await {
-        Ok((torrents, owners)) => Json(AdminTorrentListDto {
-            items: torrents
-                .iter()
-                .map(|torrent| AdminTorrentDto {
-                    torrent: torrent_dto(torrent),
-                    info_hash: torrent.info_hash.clone(),
-                    client_id: torrent.client_id,
-                    owners: owners
-                        .iter()
-                        .filter(|owner| owner.torrent_id == torrent.id)
-                        .map(|owner| OwnerDto {
-                            user_id: owner.user_id,
-                            username: owner.username.clone(),
-                        })
-                        .collect(),
-                })
-                .collect(),
-        })
-        .into_response(),
-        Err(error) => bt_error_response(&error),
-    })
-}
-
-pub(crate) async fn admin_remove(
-    State(state): State<AppState>,
-    headers: HeaderMap,
-    RawQuery(query): RawQuery,
-    AxumPath(id): AxumPath<Uuid>,
-) -> Response {
-    let service = service_or_return!(admin_service(&state, &headers, query.as_deref()));
-    no_store(match service.bt_admin_remove(id).await {
-        Ok(()) => StatusCode::NO_CONTENT.into_response(),
-        Err(error) => bt_error_response(&error),
-    })
-}
-
-pub(crate) async fn admin_access(
-    State(state): State<AppState>,
-    headers: HeaderMap,
-    RawQuery(query): RawQuery,
-    AxumPath(user_id): AxumPath<Uuid>,
-) -> Response {
-    let service = service_or_return!(admin_service(&state, &headers, query.as_deref()));
-    no_store(match service.bt_user_access(user_id).await {
-        Ok(enabled) => Json(AccessDto { enabled }).into_response(),
-        Err(error) => bt_error_response(&error),
-    })
-}
-
-pub(crate) async fn admin_set_access(
-    State(state): State<AppState>,
-    headers: HeaderMap,
-    RawQuery(query): RawQuery,
-    AxumPath(user_id): AxumPath<Uuid>,
-    body: Bytes,
-) -> Response {
-    let service = service_or_return!(admin_service(&state, &headers, query.as_deref()));
-    let request: AccessRequest = match json_body(&headers, &body) {
-        Ok(request) => request,
-        Err(status) => return no_store(status.into_response()),
-    };
-    no_store(
-        match service.bt_set_user_access(user_id, request.enabled).await {
-            Ok(()) => Json(AccessDto {
-                enabled: request.enabled,
-            })
-            .into_response(),
-            Err(error) => bt_error_response(&error),
-        },
-    )
-}
+pub(crate) use quota::quota;
 
 /// Status plus a stable code the UI translates; never includes client output or paths.
 fn bt_error_response(error: &DownloadServiceError) -> Response {
     let (status, code) = match error {
         DownloadServiceError::BtAccessDenied => (StatusCode::FORBIDDEN, "AccessDenied"),
+        DownloadServiceError::BtNoPermission => (StatusCode::FORBIDDEN, "NoPermission"),
         DownloadServiceError::BtNotConfigured => (StatusCode::CONFLICT, "NotConfigured"),
         DownloadServiceError::BtTorrentRemoving => (StatusCode::CONFLICT, "Removing"),
         DownloadServiceError::BtInLibrary => (StatusCode::CONFLICT, "InLibrary"),
+        DownloadServiceError::BtQuotaExceeded => (StatusCode::CONFLICT, "QuotaExceeded"),
+        DownloadServiceError::BtTooManyActive => (StatusCode::CONFLICT, "TooManyActive"),
+        DownloadServiceError::BtNotOrphan => (StatusCode::CONFLICT, "NotOrphan"),
         DownloadServiceError::AlreadyInOtherFolder => (StatusCode::CONFLICT, "InOtherFolder"),
         DownloadServiceError::ClientDisabled => (StatusCode::CONFLICT, "ClientDisabled"),
         DownloadServiceError::BtInvalidRoot => (StatusCode::BAD_REQUEST, "InvalidRoot"),
@@ -1269,6 +1265,9 @@ fn bt_error_response(error: &DownloadServiceError) -> Response {
         DownloadServiceError::Client(DownloadClientError::Rejected) => {
             (StatusCode::UNPROCESSABLE_ENTITY, "Rejected")
         }
+        DownloadServiceError::Client(DownloadClientError::Unsupported) => {
+            (StatusCode::UNPROCESSABLE_ENTITY, "Unsupported")
+        }
         DownloadServiceError::Client(DownloadClientError::AuthenticationFailed) => {
             (StatusCode::BAD_GATEWAY, "AuthenticationFailed")
         }
@@ -1277,6 +1276,16 @@ fn bt_error_response(error: &DownloadServiceError) -> Response {
         ) => (StatusCode::BAD_GATEWAY, "Unreachable"),
         DownloadServiceError::BtFileUnavailable => {
             (StatusCode::SERVICE_UNAVAILABLE, "FileUnavailable")
+        }
+        // Expected while a file downloads; the player retries.
+        DownloadServiceError::BtNotYetAvailable => {
+            return (
+                StatusCode::SERVICE_UNAVAILABLE,
+                Json(ErrorDto {
+                    code: "NotYetAvailable",
+                }),
+            )
+                .into_response();
         }
         DownloadServiceError::NotFound => (StatusCode::NOT_FOUND, "NotFound"),
         DownloadServiceError::InvalidInput
@@ -1304,6 +1313,24 @@ mod tests {
         assert_eq!(media_kind("noextension"), BtMediaKind::Other);
         assert_eq!(content_type("a.mp4"), "video/mp4");
         assert_eq!(content_type("a.bin"), "application/octet-stream");
+    }
+
+    #[test]
+    fn positions_past_ninety_five_percent_count_as_watched() {
+        assert_eq!(settle_position(940, Some(1_000)), (940, false));
+        assert_eq!(settle_position(950, Some(1_000)), (0, true));
+        assert_eq!(settle_position(5, None), (5, false));
+        assert_eq!(settle_position(i64::MAX, Some(i64::MAX)), (0, true));
+    }
+
+    #[test]
+    fn client_paths_that_could_escape_are_dropped() {
+        for path in ["Show/e01.mkv", "e01.mkv"] {
+            assert!(safe_relative(path), "{path}");
+        }
+        for path in ["", "/etc/passwd", "../x", "a/../b", "a//b", "a\\b", "./a"] {
+            assert!(!safe_relative(path), "{path}");
+        }
     }
 
     #[cfg(unix)]
