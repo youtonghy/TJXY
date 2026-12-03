@@ -87,6 +87,7 @@ mod m20261013_000086_reresolve_art_for_projected_library_items;
 mod m20261022_000087_client_releases;
 mod m20261023_000088_stream_addresses;
 mod m20261203_000089_download_clients;
+mod m20261203_000090_bt_space;
 
 use std::collections::HashSet;
 
@@ -218,6 +219,12 @@ async fn validate_current_schema(
         "work_job_retention_queue",
         "download_clients",
         "download_tasks",
+        "bt_settings",
+        "bt_access",
+        "bt_torrents",
+        "bt_torrent_owners",
+        "bt_files",
+        "bt_playback_tickets",
     ] {
         if !manager.has_table(table).await? {
             missing.push(format!("table {table}"));
@@ -376,6 +383,7 @@ impl MigratorTrait for Migrator {
             Box::new(m20261022_000087_client_releases::Migration),
             Box::new(m20261023_000088_stream_addresses::Migration),
             Box::new(m20261203_000089_download_clients::Migration),
+            Box::new(m20261203_000090_bt_space::Migration),
         ]
     }
 }

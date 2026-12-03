@@ -394,7 +394,7 @@ fn take_alias(
     Ok(canonical.or(alias))
 }
 
-fn requested_range(headers: &HeaderMap, size: u64) -> Result<Option<(u64, u64)>, ()> {
+pub(crate) fn requested_range(headers: &HeaderMap, size: u64) -> Result<Option<(u64, u64)>, ()> {
     let Some(value) = headers.get(header::RANGE) else {
         return Ok(None);
     };
@@ -430,7 +430,7 @@ fn requested_range(headers: &HeaderMap, size: u64) -> Result<Option<(u64, u64)>,
     Ok(Some((start, end_exclusive)))
 }
 
-fn build_response(
+pub(crate) fn build_response(
     status: StatusCode,
     content_length: u64,
     etag: &str,
@@ -453,7 +453,7 @@ fn build_response(
         .unwrap_or_else(|_| response(StatusCode::INTERNAL_SERVER_ERROR, "response failed"))
 }
 
-fn unsatisfied(size: u64) -> Response {
+pub(crate) fn unsatisfied(size: u64) -> Response {
     let mut response = response(
         StatusCode::RANGE_NOT_SATISFIABLE,
         "range is not satisfiable",

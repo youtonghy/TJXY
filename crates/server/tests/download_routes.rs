@@ -103,7 +103,7 @@ impl DownloadClient for FakeClient {
             .collect())
     }
 
-    async fn remove(&self, hash: InfoHash) -> Result<(), DownloadClientError> {
+    async fn remove(&self, hash: InfoHash, _delete_data: bool) -> Result<(), DownloadClientError> {
         let mut state = self.0.lock().unwrap();
         state.torrents.remove(&hash.to_hex());
         state.removed.push(hash.to_hex());

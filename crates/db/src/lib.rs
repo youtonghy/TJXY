@@ -7,6 +7,7 @@ mod api_key;
 mod asset;
 mod asset_storage;
 mod auth;
+mod bt;
 mod cache_invalidation;
 mod catalog_publication;
 mod catalog_query;
@@ -99,6 +100,10 @@ pub use auth::{
     AuthRepository, AuthRepositoryError, AuthSessionQuery, AuthSessionRecord, AuthUser,
     AuthenticatedPrincipal, AuthenticationOrigin, CredentialSnapshot, IssuedSession,
     SessionCapabilitiesDraft, SessionDraft,
+};
+pub use bt::{
+    BtFileRecord, BtMediaKind, BtOwnerRecord, BtPlaybackTicketDraft, BtRepository,
+    BtRepositoryError, BtSettings, BtTorrentRecord, BtTorrentState, NewBtFile, NewBtTorrent,
 };
 pub use cache_invalidation::{
     CacheInvalidationClock, CacheInvalidationRepository, CacheInvalidationRepositoryError,

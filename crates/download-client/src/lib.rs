@@ -216,8 +216,9 @@ pub trait DownloadClient: Send + Sync {
         hashes: &[InfoHash],
     ) -> Result<Vec<TorrentStatus>, DownloadClientError>;
 
-    /// Removes a torrent from the client while keeping its downloaded data.
-    async fn remove(&self, hash: InfoHash) -> Result<(), DownloadClientError>;
+    /// Removes a torrent from the client, deleting its downloaded data only when `delete_data`
+    /// is set. Removing an unknown torrent succeeds.
+    async fn remove(&self, hash: InfoHash, delete_data: bool) -> Result<(), DownloadClientError>;
 }
 
 /// Builds clients; replaced by fakes in tests.

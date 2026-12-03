@@ -258,15 +258,16 @@ impl DownloadClient for QBittorrentClient {
         torrents.into_iter().map(TorrentStatus::try_from).collect()
     }
 
-    async fn remove(&self, hash: InfoHash) -> Result<(), DownloadClientError> {
+    async fn remove(&self, hash: InfoHash, delete_data: bool) -> Result<(), DownloadClientError> {
         let url = self.url("api/v2/torrents/delete")?;
         let hash = hash.to_hex();
+        let delete_files = if delete_data { "true" } else { "false" };
         let (status, _) = self
             .send(|| {
                 Ok(self
                     .http
                     .post(url.clone())
-                    .form(&[("hashes", hash.as_str()), ("deleteFiles", "false")]))
+                    .form(&[("hashes", hash.as_str()), ("deleteFiles", delete_files)]))
             })
             .await?;
         if status.is_success() {

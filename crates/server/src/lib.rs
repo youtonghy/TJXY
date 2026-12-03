@@ -1252,6 +1252,39 @@ fn admin_download_routes() -> Router<AppState> {
             "/Admin/Downloads/Tasks/{id}",
             axum::routing::delete(downloads::delete_task),
         )
+        .route(
+            "/Admin/Bt/Settings",
+            get(downloads::bt::admin_settings).put(downloads::bt::admin_save_settings),
+        )
+        .route("/Admin/Bt/Torrents", get(downloads::bt::admin_list))
+        .route(
+            "/Admin/Bt/Torrents/{id}",
+            axum::routing::delete(downloads::bt::admin_remove),
+        )
+        .route(
+            "/Admin/Bt/Access/{user_id}",
+            get(downloads::bt::admin_access).put(downloads::bt::admin_set_access),
+        )
+        .route("/Bt/Status", get(downloads::bt::status))
+        .route(
+            "/Bt/Torrents",
+            get(downloads::bt::list)
+                .post(downloads::bt::add)
+                .layer(DefaultBodyLimit::max(DOWNLOAD_TASK_BODY_LIMIT_BYTES)),
+        )
+        .route(
+            "/Bt/Torrents/{id}",
+            axum::routing::delete(downloads::bt::remove),
+        )
+        .route("/Bt/Torrents/{id}/Files", get(downloads::bt::files))
+        .route(
+            "/Bt/Files/{id}/PlaybackTicket",
+            post(downloads::bt::issue_ticket),
+        )
+        .route(
+            "/Bt/Files/{id}/stream",
+            get(downloads::bt::stream_get).head(downloads::bt::stream_head),
+        )
 }
 
 fn admin_task_routes() -> Router<AppState> {

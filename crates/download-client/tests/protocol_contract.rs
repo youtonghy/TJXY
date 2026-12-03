@@ -142,7 +142,7 @@ async fn transmission_handshake_add_status_and_remove() {
     assert!(statuses[0].complete);
     assert_eq!(statuses[0].save_path, "/downloads/tv");
     client
-        .remove(InfoHash::from_hex(HASH).unwrap())
+        .remove(InfoHash::from_hex(HASH).unwrap(), false)
         .await
         .unwrap();
     assert!(
@@ -286,13 +286,13 @@ async fn qbittorrent_login_add_status_and_remove_keep_files() {
     assert_eq!(statuses[0].download_rate, 2048);
 
     client
-        .remove(InfoHash::from_hex(HASH).unwrap())
+        .remove(InfoHash::from_hex(HASH).unwrap(), true)
         .await
         .unwrap();
     let state = state.lock().unwrap();
     assert_eq!(
         state.deleted_with_files.as_deref(),
-        Some(format!("hashes={HASH}&deleteFiles=false").as_str())
+        Some(format!("hashes={HASH}&deleteFiles=true").as_str())
     );
 }
 

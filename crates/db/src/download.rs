@@ -93,6 +93,8 @@ pub enum DownloadRepositoryError {
     CredentialIdentityConflict,
     #[error("download task already exists for this client and torrent")]
     DuplicateTask,
+    #[error("download client is used by the BT download space")]
+    ClientInUse,
     #[error("stored download client credential envelope is malformed")]
     InvalidStoredEnvelope,
     #[error("download repository database operation failed: {0}")]
@@ -294,6 +296,9 @@ impl<'connection> DownloadClientRepository<'connection> {
             };
             if current.revision != expected_revision {
                 return Err(DownloadRepositoryError::RevisionConflict);
+            }
+            if crate::bt::client_in_use_on(&transaction, id).await? {
+                return Err(DownloadRepositoryError::ClientInUse);
             }
             let backend = transaction.get_database_backend();
             // Explicit rather than relying on SQLite foreign-key enforcement being enabled.
@@ -879,7 +884,7 @@ fn validate_sealed(sealed: &SealedCredential) -> Result<(), DownloadRepositoryEr
     }
 }
 
-fn validate_label(value: &str, max_chars: usize) -> Result<(), DownloadRepositoryError> {
+pub(crate) fn validate_label(value: &str, max_chars: usize) -> Result<(), DownloadRepositoryError> {
     if value.trim().is_empty()
         || value.trim() != value
         || value.chars().count() > max_chars
@@ -900,7 +905,7 @@ fn validate_path(value: &str, allow_empty: bool) -> Result<(), DownloadRepositor
     Ok(())
 }
 
-fn clip(value: &str, max_chars: usize) -> String {
+pub(crate) fn clip(value: &str, max_chars: usize) -> String {
     value
         .chars()
         .filter(|character| !character.is_control())
@@ -910,7 +915,7 @@ fn clip(value: &str, max_chars: usize) -> String {
         .to_owned()
 }
 
-fn is_unique_violation(error: Option<&DbErr>) -> bool {
+pub(crate) fn is_unique_violation(error: Option<&DbErr>) -> bool {
     error
         .and_then(DbErr::sql_err)
         .is_some_and(|error| matches!(error, SqlErr::UniqueConstraintViolation(_)))

@@ -246,10 +246,10 @@ impl DownloadClient for TransmissionClient {
         torrents.into_iter().map(TorrentStatus::try_from).collect()
     }
 
-    async fn remove(&self, hash: InfoHash) -> Result<(), DownloadClientError> {
+    async fn remove(&self, hash: InfoHash, delete_data: bool) -> Result<(), DownloadClientError> {
         self.rpc(
             "torrent-remove",
-            json!({ "ids": [hash.to_hex()], "delete-local-data": false }),
+            json!({ "ids": [hash.to_hex()], "delete-local-data": delete_data }),
         )
         .await
         .map(|_| ())

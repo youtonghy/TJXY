@@ -837,6 +837,46 @@ fn open_relative_no_symlinks(
     ))
 }
 
+/// Opens the regular file `relative` beneath the directory `root` without following any
+/// symbolic link below `root`, so content written by another program cannot redirect the read
+/// outside that directory.
+///
+/// # Errors
+///
+/// Returns an I/O error when `root` is not a directory, `relative` is not a plain relative path,
+/// any component is a symbolic link, or the target is not a regular file.
+#[cfg(unix)]
+pub fn open_file_beneath(root: &Path, relative: &Path) -> Result<std::fs::File, std::io::Error> {
+    let root = std::fs::File::open(root)?;
+    if !root.metadata()?.is_dir() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "root is not a directory",
+        ));
+    }
+    let file = open_relative_no_symlinks(&root, relative)?;
+    if !file.metadata()?.is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "path is not a regular file",
+        ));
+    }
+    Ok(file)
+}
+
+/// Secure reads need `openat` without symlink following, which this platform build lacks.
+///
+/// # Errors
+///
+/// Always returns [`std::io::ErrorKind::Unsupported`].
+#[cfg(not(unix))]
+pub fn open_file_beneath(_root: &Path, _relative: &Path) -> Result<std::fs::File, std::io::Error> {
+    Err(std::io::Error::new(
+        std::io::ErrorKind::Unsupported,
+        "secure filesystem reads are not supported on this platform",
+    ))
+}
+
 #[allow(clippy::needless_pass_by_value)] // `Result::map_err` passes the owned error.
 fn map_io_error(error: std::io::Error) -> BackendError {
     if error.kind() == std::io::ErrorKind::NotFound {

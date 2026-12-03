@@ -42,6 +42,8 @@ use zeroize::Zeroizing;
 
 use crate::{AppState, auth};
 
+pub(crate) mod bt;
+
 /// How often the monitor polls clients for tracked torrents.
 pub(crate) const MONITOR_INTERVAL: Duration = Duration::from_secs(5);
 /// A torrent missing from its client this long after submission is considered removed.
@@ -87,6 +89,24 @@ pub(crate) enum DownloadServiceError {
     Credential(#[from] CredentialCipherError),
     #[error("library lookup failed: {0}")]
     Library(#[from] sea_orm::DbErr),
+    #[error("the BT download space is not configured")]
+    BtNotConfigured,
+    #[error("the user may not use the BT download space")]
+    BtAccessDenied,
+    #[error("the torrent is being removed")]
+    BtTorrentRemoving,
+    #[error("the torrent is already downloaded into a media library")]
+    BtInLibrary,
+    #[error("the BT folder is not an existing absolute directory")]
+    BtInvalidRoot,
+    #[error("the BT folder overlaps a media library folder")]
+    BtRootOverlapsLibrary,
+    #[error("the BT folder is outside the downloader's path mapping")]
+    BtRootOutsideMapping,
+    #[error("the BT file could not be opened")]
+    BtFileUnavailable,
+    #[error(transparent)]
+    BtRepository(#[from] tjxy_db::BtRepositoryError),
 }
 
 /// Fields an administrator submits for a client.
@@ -331,7 +351,7 @@ impl DownloadService {
                 .await?
                 .ok_or(DownloadServiceError::NotFound)?;
             let hash = InfoHash::from_hex(&task.info_hash)?;
-            self.session(&record).await?.remove(hash).await?;
+            self.session(&record).await?.remove(hash, false).await?;
         }
         if tasks.delete(id).await? {
             Ok(())
@@ -373,7 +393,7 @@ impl DownloadService {
                 }
             }
         }
-        Ok(())
+        self.poll_bt_once().await
     }
 
     async fn client_statuses(
@@ -385,11 +405,20 @@ impl DownloadService {
             .iter()
             .filter_map(|task| InfoHash::from_hex(&task.info_hash).ok())
             .collect::<Vec<_>>();
+        self.statuses_for(record, &hashes).await
+    }
+
+    /// Reads torrent statuses keyed by hex hash, mapping failures to a problem code.
+    async fn statuses_for(
+        &self,
+        record: &DownloadClientRecord,
+        hashes: &[InfoHash],
+    ) -> Result<HashMap<String, TorrentStatus>, &'static str> {
         let client = self.session(record).await.map_err(|error| {
             tracing::warn!(client_id = %record.id(), error = %error, "Download client session failed");
             problem::INVALID_RESPONSE
         })?;
-        match client.statuses(&hashes).await {
+        match client.statuses(hashes).await {
             Ok(statuses) => Ok(statuses
                 .into_iter()
                 .map(|status| (status.info_hash.to_hex(), status))
@@ -1149,17 +1178,30 @@ fn error_response(error: &DownloadServiceError) -> Response {
             | DownloadClientError::InvalidTorrent
             | DownloadClientError::InvalidSavePath,
         )
-        | DownloadServiceError::Repository(DownloadRepositoryError::InvalidInput) => {
+        | DownloadServiceError::Repository(DownloadRepositoryError::InvalidInput)
+        | DownloadServiceError::BtInvalidRoot
+        | DownloadServiceError::BtRootOverlapsLibrary
+        | DownloadServiceError::BtRootOutsideMapping
+        | DownloadServiceError::BtRepository(tjxy_db::BtRepositoryError::InvalidInput) => {
             StatusCode::BAD_REQUEST
         }
         DownloadServiceError::NotFound => StatusCode::NOT_FOUND,
-        DownloadServiceError::ClientDisabled
+        DownloadServiceError::BtAccessDenied => StatusCode::FORBIDDEN,
+        DownloadServiceError::BtNotConfigured
+        | DownloadServiceError::BtTorrentRemoving
+        | DownloadServiceError::BtInLibrary
+        | DownloadServiceError::BtRepository(
+            tjxy_db::BtRepositoryError::RevisionConflict
+            | tjxy_db::BtRepositoryError::DuplicateTorrent,
+        )
+        | DownloadServiceError::ClientDisabled
         | DownloadServiceError::AlreadyInOtherFolder
         | DownloadServiceError::Repository(
             DownloadRepositoryError::NameConflict
             | DownloadRepositoryError::RevisionConflict
             | DownloadRepositoryError::CredentialIdentityConflict
-            | DownloadRepositoryError::DuplicateTask,
+            | DownloadRepositoryError::DuplicateTask
+            | DownloadRepositoryError::ClientInUse,
         ) => StatusCode::CONFLICT,
         DownloadServiceError::Client(
             DownloadClientError::AuthenticationFailed | DownloadClientError::Rejected,
@@ -1171,6 +1213,8 @@ fn error_response(error: &DownloadServiceError) -> Response {
         | DownloadServiceError::Client(DownloadClientError::Setup)
         | DownloadServiceError::Credential(_)
         | DownloadServiceError::Library(_)
+        | DownloadServiceError::BtFileUnavailable
+        | DownloadServiceError::BtRepository(_)
         | DownloadServiceError::Repository(_) => StatusCode::SERVICE_UNAVAILABLE,
     };
     if status == StatusCode::SERVICE_UNAVAILABLE {

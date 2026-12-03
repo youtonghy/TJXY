@@ -1222,6 +1222,7 @@ async fn update_user_fields(
         .ok_or(AuthRepositoryError::UserNotFound)?;
     lock_user_revision(transaction, user_id, current.auth_revision()).await?;
     delete_for_user_on(transaction, user_id).await?;
+    crate::bt::delete_for_user_on(transaction, user_id.as_uuid()).await?;
     let mut update = Query::update();
     update
         .table(Alias::new("users"))
