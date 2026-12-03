@@ -18,14 +18,28 @@ import { renderWithAdmin, strictTestDataProvider } from '../test/renderWithAdmin
 import { AdminNotifications } from '../ui/AdminNotifications';
 import { UserEdit } from './UserEdit';
 import { updateUserPassword, updateUserPolicy } from './userCommands';
+import { getBtAccess, setBtAccess } from '../downloads/btSpaceApi';
 
 vi.mock('./userCommands', () => ({
   updateUserPassword: vi.fn(),
   updateUserPolicy: vi.fn(),
 }));
+vi.mock('../downloads/btSpaceApi', () => ({
+  getBtAccess: vi.fn(),
+  setBtAccess: vi.fn(),
+}));
 
 const passwordMock = vi.mocked(updateUserPassword);
 const policyMock = vi.mocked(updateUserPolicy);
+const btAccessMock = vi.mocked(getBtAccess);
+const setBtAccessMock = vi.mocked(setBtAccess);
+
+beforeEach(() => {
+  btAccessMock.mockReset();
+  btAccessMock.mockResolvedValue(false);
+  setBtAccessMock.mockReset();
+  setBtAccessMock.mockResolvedValue(undefined);
+});
 
 const record: UserRecord = {
   Id: 'user/id',
@@ -137,7 +151,7 @@ it('shows a safe initial error and retries the same deep link', async () => {
   expect(getOne).toHaveBeenCalledTimes(2);
 });
 
-it('renders one H1, durable breadcrumbs, and the four unframed command sections', async () => {
+it('renders one H1, durable breadcrumbs, and the five unframed command sections', async () => {
   renderEdit();
 
   const heading = await screen.findByRole('heading', { level: 1, name: 'Edit Bob' });
@@ -151,9 +165,24 @@ it('renders one H1, durable breadcrumbs, and the four unframed command sections'
   expect(screen.getAllByRole('heading', { level: 2 }).map((item) => item.textContent)).toEqual([
     'Identity',
     'Access policy',
+    'BT downloads',
     'Password',
     'Danger zone',
   ]);
+});
+
+it('grants BT download access from its own section', async () => {
+  const user = userEvent.setup();
+  renderEdit();
+
+  const toggle = await screen.findByRole('switch', { name: 'Allow BT downloads' });
+  await waitFor(() => { expect(toggle).toBeEnabled(); });
+  expect(toggle).not.toBeChecked();
+  await user.click(toggle);
+  await user.click(screen.getByRole('button', { name: 'Save BT access' }));
+
+  await waitFor(() => { expect(setBtAccessMock).toHaveBeenCalledWith('user/id', true); });
+  expect(btAccessMock).toHaveBeenCalledWith('user/id');
 });
 
 it('retains the current record and identity draft when a manual reload fails', async () => {

@@ -185,7 +185,7 @@ export function AddTorrentDialog({
   );
 }
 
-function ChoiceSelect({
+export function ChoiceSelect({
   isDisabled,
   label,
   onChange,

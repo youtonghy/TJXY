@@ -9,6 +9,7 @@ import {
   TextField,
 } from '@heroui/react';
 import {
+  HardDriveDownload,
   KeyRound,
   RefreshCw,
   Save,
@@ -28,6 +29,7 @@ import {
   useUpdate,
 } from 'ra-core';
 import {
+  useEffect,
   useRef,
   useState,
   type ReactNode,
@@ -35,6 +37,7 @@ import {
 } from 'react';
 
 import type { UserRecord } from '../api/types';
+import { getBtAccess, setBtAccess } from '../downloads/btSpaceApi';
 import { AsyncContent } from '../ui/AsyncContent';
 import { ConfirmDialog } from '../ui/ConfirmDialog';
 import { PageHeader } from '../ui/PageHeader';
@@ -108,6 +111,7 @@ function UserEditView() {
           >
             <RenamePanel record={record} onSaved={refresh} />
             <PolicyPanel record={record} onSaved={refresh} />
+            <BtAccessPanel record={record} />
             <PasswordPanel record={record} onSaved={refresh} />
             <DeletePanel record={record} />
           </div>
@@ -212,6 +216,58 @@ export function PolicyPanel({ record, onSaved }: PanelProps) {
         <Button aria-busy={state.pending} isDisabled={state.pending} type="submit">
           <Save aria-hidden="true" className="size-4" />
           <span className="inline-flex min-h-5 items-center">Save access policy</span>
+        </Button>
+      </form>
+    </CommandSection>
+  );
+}
+
+export function BtAccessPanel({ record }: { record: UserRecord }) {
+  const [enabled, setEnabled] = useState<boolean>();
+  const [loadFailed, setLoadFailed] = useState(false);
+  const notify = useNotify();
+  const [state, run] = useSectionCommand();
+
+  useEffect(() => {
+    let active = true;
+    void getBtAccess(record.id)
+      .then((value) => { if (active) setEnabled(value); })
+      .catch(() => { if (active) setLoadFailed(true); });
+    return () => { active = false; };
+  }, [record.id]);
+
+  const submit = (event: SyntheticEvent<HTMLFormElement, SubmitEvent>) => {
+    event.preventDefault();
+    if (enabled === undefined) return;
+    void run(async () => {
+      await setBtAccess(record.id, enabled);
+      notify('BT download access updated.', { type: 'success' });
+    });
+  };
+
+  return (
+    <CommandSection
+      description={record.Policy.IsAdministrator
+        ? 'Administrators can always use BT downloads.'
+        : 'Let this user add torrents and watch them in their own BT download space. Turning it off keeps their torrents.'}
+      icon={<HardDriveDownload aria-hidden="true" className="size-4" />}
+      title="BT downloads"
+    >
+      <form className="max-w-lg space-y-4" onSubmit={submit}>
+        {loadFailed ? (
+          <CommandError error={new Error('BT access could not be loaded.')} />
+        ) : (
+          <PolicySwitch
+            isDisabled={state.pending || enabled === undefined}
+            isSelected={enabled ?? false}
+            label="Allow BT downloads"
+            onChange={setEnabled}
+          />
+        )}
+        <CommandError error={state.error} />
+        <Button aria-busy={state.pending} isDisabled={state.pending || enabled === undefined} type="submit">
+          <Save aria-hidden="true" className="size-4" />
+          <span className="inline-flex min-h-5 items-center">Save BT access</span>
         </Button>
       </form>
     </CommandSection>

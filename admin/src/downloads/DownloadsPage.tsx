@@ -1,5 +1,5 @@
 import { Alert, Button, Checkbox, ProgressBar, Table, Tabs, Tooltip } from '@heroui/react';
-import { Download, HardDriveDownload, Pencil, Plus, RefreshCw, Server, Trash2 } from 'lucide-react';
+import { Download, HardDriveDownload, Pencil, Plus, RefreshCw, Server, Trash2, Users } from 'lucide-react';
 import { useLogoutIfAccessDenied, useNotify } from 'ra-core';
 import { useCallback, useEffect, useState, type Key } from 'react';
 
@@ -11,6 +11,7 @@ import { StatusChip, type StatusTone } from '../ui/StatusChip';
 import { PageError } from '../ui/SystemPages';
 import { useAuthoritativeLoad } from '../ui/useAuthoritativeLoad';
 import { AddTorrentDialog } from './AddTorrentDialog';
+import { BtSpacePanel } from './BtSpacePanel';
 import { DownloadClientDialog } from './DownloadClientDialog';
 import {
   deleteDownloadClient,
@@ -24,7 +25,7 @@ import {
 } from './downloadApi';
 
 const POLL_INTERVAL_MS = 5_000;
-type Tab = 'tasks' | 'clients';
+type Tab = 'tasks' | 'clients' | 'bt';
 interface Snapshot { clients: DownloadClientList; tasks: DownloadTask[]; libraries: LibraryOption[] }
 type LoadResult = { snapshot: Snapshot } | { error: unknown };
 type Translate = (english: string, chinese?: string) => string;
@@ -93,21 +94,26 @@ export function DownloadsPage() {
       {snapshot === null ? (
         error !== null ? <PageError error={error} headingLevel={2} onRetry={() => { void reload(); }} /> : null
       ) : (
-        <Tabs aria-label={tr('Downloads', '下载')} className="gap-5" onSelectionChange={(key: Key) => { setTab(key === 'clients' ? 'clients' : 'tasks'); }} selectedKey={tab}>
+        <Tabs aria-label={tr('Downloads', '下载')} className="gap-5" onSelectionChange={(key: Key) => { setTab(key === 'clients' || key === 'bt' ? key : 'tasks'); }} selectedKey={tab}>
           <Tabs.ListContainer className="w-full sm:w-fit">
-            <Tabs.List className="grid w-full grid-cols-2 sm:min-w-80">
+            <Tabs.List className="grid w-full grid-cols-3 sm:min-w-[30rem]">
               <Tabs.Tab className="h-10 gap-2 whitespace-nowrap px-4" id="tasks">
                 <HardDriveDownload aria-hidden="true" className="size-4" />{tr('Download tasks', '下载任务')}<Tabs.Indicator />
               </Tabs.Tab>
               <Tabs.Tab className="h-10 gap-2 whitespace-nowrap px-4" id="clients">
                 <Server aria-hidden="true" className="size-4" />{tr('Downloaders', '下载器')}<Tabs.Indicator />
               </Tabs.Tab>
+              <Tabs.Tab className="h-10 gap-2 whitespace-nowrap px-4" id="bt">
+                <Users aria-hidden="true" className="size-4" />{tr('BT space', 'BT 空间')}<Tabs.Indicator />
+              </Tabs.Tab>
             </Tabs.List>
           </Tabs.ListContainer>
           <Tabs.Panel className="mt-0 p-0" id={tab} key={tab}>
             {tab === 'tasks'
               ? <TaskTable onChanged={() => { void reload(); }} snapshot={snapshot} />
-              : <ClientList clients={snapshot.clients.items} encryptionAvailable={encryptionAvailable} onAdd={() => { setEditing(null); }} onChanged={() => { void reload(); }} onEdit={setEditing} />}
+              : tab === 'bt'
+                ? <BtSpacePanel clients={snapshot.clients.items} />
+                : <ClientList clients={snapshot.clients.items} encryptionAvailable={encryptionAvailable} onAdd={() => { setEditing(null); }} onChanged={() => { void reload(); }} onEdit={setEditing} />}
           </Tabs.Panel>
         </Tabs>
       )}

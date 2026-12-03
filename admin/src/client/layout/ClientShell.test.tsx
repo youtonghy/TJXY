@@ -1,12 +1,14 @@
-import { render, screen, within } from '@testing-library/react';
+import { render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { MemoryRouter } from 'react-router-dom';
 import { ClientShell } from './ClientShell';
 import { getAiModels } from '../ai/aiApi';
+import { getBtStatus } from '../bt/btApi';
 import { SystemLocaleProvider } from '../../settings/SystemLocaleProvider';
 import { ClientThemeRuntime } from '../themes/ThemeRuntime';
 
 vi.mock('../ai/aiApi', () => ({ getAiModels: vi.fn() }));
+vi.mock('../bt/btApi', () => ({ getBtStatus: vi.fn() }));
 vi.mock('../../settings/systemSettingsApi', () => ({
   getPublicSystemSettings: vi.fn().mockResolvedValue({
     locale: 'en-US', siteTitle: 'TJXY', siteSubtitle: 'Your media library',
@@ -18,6 +20,7 @@ vi.mock('../../settings/systemSettingsApi', () => ({
 }));
 
 const getAiModelsMock = vi.mocked(getAiModels);
+const getBtStatusMock = vi.mocked(getBtStatus);
 
 vi.mock('../auth/ClientAuthContext', () => ({
   useClientAuth: () => ({
@@ -28,6 +31,8 @@ vi.mock('../auth/ClientAuthContext', () => ({
 
 beforeEach(() => {
   getAiModelsMock.mockReset();
+  getBtStatusMock.mockReset();
+  getBtStatusMock.mockResolvedValue({ enabled: false, configured: true });
   getAiModelsMock.mockResolvedValue([{ id: '018f17ac-4e99-7ec5-b4fd-8f15ca9f4f11', displayName: 'Cinema Guide', isDefault: true }]);
   localStorage.clear();
   localStorage.setItem('tjxy-system-locale', 'en-US');
@@ -86,6 +91,21 @@ it('hides the AI assistant destination when no model is configured', async () =>
 
   expect(await screen.findByRole('link', { name: 'Rankings' })).toBeVisible();
   expect(screen.queryByRole('link', { name: 'AI assistant' })).not.toBeInTheDocument();
+});
+
+it('shows BT downloads only to users with BT access', async () => {
+  getBtStatusMock.mockResolvedValue({ enabled: true, configured: true });
+  renderShell('/app/');
+
+  expect(await screen.findByRole('link', { name: 'BT downloads' })).toHaveAttribute('href', '/app/bt');
+});
+
+it('hides BT downloads without access', async () => {
+  renderShell('/app/');
+
+  expect(await screen.findByRole('link', { name: 'Rankings' })).toBeVisible();
+  await waitFor(() => { expect(getBtStatusMock).toHaveBeenCalled(); });
+  expect(screen.queryByRole('link', { name: 'BT downloads' })).not.toBeInTheDocument();
 });
 
 it('uses the shared system mark for the home brand link', async () => {

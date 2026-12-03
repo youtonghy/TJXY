@@ -24,7 +24,7 @@ export type ThemeOptionField =
   };
 
 export interface ThemeNavigationItem {
-  id: 'home' | 'libraries' | 'iptv' | 'search' | 'rankings' | 'ai';
+  id: 'home' | 'libraries' | 'iptv' | 'search' | 'rankings' | 'ai' | 'bt';
   to: string;
   label: string;
   icon: ComponentType<{ className?: string; 'aria-hidden'?: boolean }>;
