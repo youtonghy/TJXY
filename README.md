@@ -238,19 +238,38 @@ Users can also add torrents in the app under **BT downloads** and watch the
 files there. This space is separate from the media libraries: its content is
 never scanned, matched, or shown on the home page, in search, or in rankings.
 
-- Set it up under **Operations → Downloads → BT space**: pick a downloader and
-  an existing folder on the TJXY host that neither contains nor sits inside a
-  library folder. The downloader's path mapping applies to this folder.
+- Set it up under **Operations → BT management → Settings**: pick a downloader
+  and an existing folder on the TJXY host that neither contains nor sits inside
+  a library folder. The downloader's path mapping applies to this folder.
 - Administrators can always use it; enable other users on their edit page
-  (**BT downloads**). Turning it off keeps their torrents.
+  (**BT downloads**) or under **BT management → Users**. Turning it off keeps
+  their torrents.
 - Each torrent is saved once in `<folder>/<info-hash>/`. When several users add
   the same torrent it is downloaded once and shared; ownership is kept only in
   the database, so users never see each other's lists.
 - When the last owner removes a torrent, TJXY asks the downloader to remove it
-  **and delete its files**. Administrators can remove a torrent for everyone.
-- Files can be played once the whole torrent finishes. Playback is direct (no
-  transcoding), so browsers may not play every format; the desktop app plays
-  more. TJXY reads the files without following symbolic links.
+  **and delete its files**. Administrators can remove a torrent for everyone or
+  for a single owner.
+- Quotas: a default storage quota and number of downloads at once, with
+  per-user overrides. Every torrent counts its full size against each owner,
+  even when shared. Administrators are not limited. A `.torrent` file that does
+  not fit is rejected; a magnet link is rejected only when the user is already
+  at the quota, and is paused once its size is known if it does not fit.
+- Files can be played while the torrent downloads. TJXY asks the downloader to
+  fetch pieces in order (qBittorrent, and Transmission 4.1 or later) and serves
+  only the part already downloaded; a request past it waits up to 10 seconds,
+  then answers `503` with `Retry-After`. MP4 files whose index sits at the end
+  usually cannot start until that part arrives; MKV and similar formats start
+  sooner. Playback is direct (no transcoding), so browsers may not play every
+  format; the desktop app plays more. TJXY reads the files without following
+  symbolic links.
+- The app remembers where each user stopped in each file and resumes there;
+  watching 95% or more marks the file as watched.
+- **BT management** also shows an overview, every task with pause, resume and
+  speed limits (and defaults for new torrents), per-file progress, and daily
+  download, upload and per-user streaming traffic (kept 400 days). It lists
+  hash folders that no torrent refers to and can delete them, which needs
+  write access to the BT folder; TJXY otherwise only reads it.
 - A torrent already being downloaded into a library is rejected here, because a
   downloader keeps one save folder per torrent.
 

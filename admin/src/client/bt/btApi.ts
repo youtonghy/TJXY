@@ -25,6 +25,31 @@ export interface BtTorrent {
   totalSize: number;
   createdAt: string;
   completedAt: string | null;
+  paused: boolean;
+  overQuota: boolean;
+}
+
+export interface BtQuota {
+  /** `null` means unlimited. */
+  quotaBytes: number | null;
+  maxActive: number | null;
+  usedBytes: number;
+  active: number;
+  torrents: number;
+  /** Administrators are not limited. */
+  exempt: boolean;
+}
+
+export interface BtPosition {
+  positionTicks: number;
+  durationTicks: number | null;
+  played: boolean;
+}
+
+export interface BtStream {
+  url: string;
+  /** Set while the torrent downloads: whether the downloader fetches pieces in order. */
+  sequentialDownload: boolean | null;
 }
 
 export interface BtFile {
@@ -32,6 +57,12 @@ export interface BtFile {
   path: string;
   size: number;
   mediaKind: BtMediaKind;
+  /** Bytes downloaded so far. */
+  completed: number;
+  /** Bytes from the start of the file that can be played now. */
+  available: number;
+  playable: boolean;
+  position: BtPosition | null;
 }
 
 export type BtSource = { magnetUri: string } | { torrentFile: File };
@@ -77,16 +108,51 @@ export async function getBtTorrentFiles(id: string): Promise<{ torrent: BtTorren
   return { torrent: toTorrent(value.Torrent), files: value.Items.map(toFile) };
 }
 
+export async function getBtQuota(): Promise<BtQuota> {
+  const value = await btRequest('/Bt/Quota');
+  if (!isRecord(value)
+    || !isOptionalCount(value.QuotaBytes)
+    || !isOptionalCount(value.MaxActive)
+    || !isCount(value.UsedBytes)
+    || !isCount(value.Active)
+    || !isCount(value.Torrents)
+    || typeof value.Exempt !== 'boolean') {
+    throw invalid();
+  }
+  return {
+    quotaBytes: value.QuotaBytes,
+    maxActive: value.MaxActive,
+    usedBytes: value.UsedBytes,
+    active: value.Active,
+    torrents: value.Torrents,
+    exempt: value.Exempt,
+  };
+}
+
 /** Issues a short-lived ticket and returns an absolute stream URL that needs no other credential. */
-export async function issueBtStreamUrl(fileId: string): Promise<string> {
+export async function issueBtStream(fileId: string): Promise<BtStream> {
   const value = await btRequest(`/Bt/Files/${requireId(fileId)}/PlaybackTicket`, { method: 'POST' });
   if (!isRecord(value)
     || typeof value.StreamUrl !== 'string'
     || !value.StreamUrl.startsWith(`/Bt/Files/${fileId}/stream?`)
-    || !validDate(value.ExpiresAt)) {
+    || !validDate(value.ExpiresAt)
+    || !(value.SequentialDownload === undefined || value.SequentialDownload === null || typeof value.SequentialDownload === 'boolean')) {
     throw invalid();
   }
-  return resolveApiUrl(value.StreamUrl);
+  return { url: resolveApiUrl(value.StreamUrl), sequentialDownload: value.SequentialDownload ?? null };
+}
+
+/** Remembers where playback stopped. Positions near the end mark the file as watched. */
+export async function saveBtPosition(fileId: string, positionTicks: number, durationTicks: number | null, init: RequestInit = {}): Promise<BtPosition> {
+  const value = await btRequest(`/Bt/Files/${requireId(fileId)}/Position`, {
+    ...init,
+    method: 'PUT',
+    body: JSON.stringify({
+      PositionTicks: Math.max(0, Math.round(positionTicks)),
+      DurationTicks: durationTicks === null ? null : Math.max(0, Math.round(durationTicks)),
+    }),
+  });
+  return toPosition(value);
 }
 
 async function btRequest(path: string, init: RequestInit = {}): Promise<unknown> {
@@ -121,7 +187,9 @@ function toTorrent(value: unknown): BtTorrent {
     || !isCount(value.DownloadRate)
     || !isCount(value.TotalSize)
     || !validDate(value.CreatedAt)
-    || !(value.CompletedAt === null || validDate(value.CompletedAt))) {
+    || !(value.CompletedAt === null || validDate(value.CompletedAt))
+    || typeof value.Paused !== 'boolean'
+    || typeof value.OverQuota !== 'boolean') {
     throw invalid();
   }
   return {
@@ -134,6 +202,8 @@ function toTorrent(value: unknown): BtTorrent {
     totalSize: value.TotalSize,
     createdAt: value.CreatedAt,
     completedAt: value.CompletedAt,
+    paused: value.Paused,
+    overQuota: value.OverQuota,
   };
 }
 
@@ -142,10 +212,32 @@ function toFile(value: unknown): BtFile {
     || !validUuid(value.Id)
     || !validText(value.Path, 2048)
     || !isCount(value.Size)
-    || !btMediaKinds.includes(value.MediaKind as BtMediaKind)) {
+    || !btMediaKinds.includes(value.MediaKind as BtMediaKind)
+    || !isCount(value.Completed)
+    || !isCount(value.Available)
+    || typeof value.Playable !== 'boolean') {
     throw invalid();
   }
-  return { id: value.Id, path: value.Path, size: value.Size, mediaKind: value.MediaKind as BtMediaKind };
+  return {
+    id: value.Id,
+    path: value.Path,
+    size: value.Size,
+    mediaKind: value.MediaKind as BtMediaKind,
+    completed: value.Completed,
+    available: value.Available,
+    playable: value.Playable,
+    position: value.Position === null ? null : toPosition(value.Position),
+  };
+}
+
+function toPosition(value: unknown): BtPosition {
+  if (!isRecord(value)
+    || !isCount(value.PositionTicks)
+    || !isOptionalCount(value.DurationTicks)
+    || typeof value.Played !== 'boolean') {
+    throw invalid();
+  }
+  return { positionTicks: value.PositionTicks, durationTicks: value.DurationTicks, played: value.Played };
 }
 
 function isState(value: unknown): value is BtTorrentState {
@@ -154,6 +246,10 @@ function isState(value: unknown): value is BtTorrentState {
 
 function isCount(value: unknown): value is number {
   return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0;
+}
+
+function isOptionalCount(value: unknown): value is number | null {
+  return value === null || isCount(value);
 }
 
 function requireId(id: string): string {

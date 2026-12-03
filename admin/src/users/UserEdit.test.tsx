@@ -18,27 +18,36 @@ import { renderWithAdmin, strictTestDataProvider } from '../test/renderWithAdmin
 import { AdminNotifications } from '../ui/AdminNotifications';
 import { UserEdit } from './UserEdit';
 import { updateUserPassword, updateUserPolicy } from './userCommands';
-import { getBtAccess, setBtAccess } from '../downloads/btSpaceApi';
+import { getBtUser, saveBtUser } from '../bt/btAdminApi';
 
 vi.mock('./userCommands', () => ({
   updateUserPassword: vi.fn(),
   updateUserPolicy: vi.fn(),
 }));
-vi.mock('../downloads/btSpaceApi', () => ({
-  getBtAccess: vi.fn(),
-  setBtAccess: vi.fn(),
+vi.mock('../bt/btAdminApi', () => ({
+  getBtUser: vi.fn(),
+  saveBtUser: vi.fn(),
 }));
 
 const passwordMock = vi.mocked(updateUserPassword);
 const policyMock = vi.mocked(updateUserPolicy);
-const btAccessMock = vi.mocked(getBtAccess);
-const setBtAccessMock = vi.mocked(setBtAccess);
+const btAccessMock = vi.mocked(getBtUser);
+const setBtAccessMock = vi.mocked(saveBtUser);
+const btDetail = {
+  userId: 'user/id',
+  enabled: false,
+  quotaOverride: null,
+  maxActiveOverride: null,
+  usedBytes: 0,
+  active: 0,
+  torrents: 0,
+};
 
 beforeEach(() => {
   btAccessMock.mockReset();
-  btAccessMock.mockResolvedValue(false);
+  btAccessMock.mockResolvedValue(btDetail);
   setBtAccessMock.mockReset();
-  setBtAccessMock.mockResolvedValue(undefined);
+  setBtAccessMock.mockImplementation(async (userId, enabled, quotaOverride, maxActiveOverride) => Promise.resolve({ ...btDetail, userId, enabled, quotaOverride, maxActiveOverride }));
 });
 
 const record: UserRecord = {
@@ -179,9 +188,11 @@ it('grants BT download access from its own section', async () => {
   await waitFor(() => { expect(toggle).toBeEnabled(); });
   expect(toggle).not.toBeChecked();
   await user.click(toggle);
+  await user.type(screen.getByRole('textbox', { name: 'Storage quota (GiB)' }), '1.5');
+  await user.type(screen.getByRole('textbox', { name: 'Active downloads at once' }), '2');
   await user.click(screen.getByRole('button', { name: 'Save BT access' }));
 
-  await waitFor(() => { expect(setBtAccessMock).toHaveBeenCalledWith('user/id', true); });
+  await waitFor(() => { expect(setBtAccessMock).toHaveBeenCalledWith('user/id', true, 1_610_612_736, 2); });
   expect(btAccessMock).toHaveBeenCalledWith('user/id');
 });
 

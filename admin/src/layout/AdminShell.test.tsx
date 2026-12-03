@@ -34,6 +34,7 @@ describe('AdminShell', () => {
       'Client releases',
       'Tasks',
       'Downloads',
+      'BT management',
       'Logs',
       'Google Drive',
       'OneDrive',

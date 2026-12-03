@@ -6,6 +6,7 @@ import { BtPage } from './BtPage';
 
 const api = vi.hoisted(() => ({
   addBtTorrent: vi.fn(),
+  getBtQuota: vi.fn(),
   getBtStatus: vi.fn(),
   listBtTorrents: vi.fn(),
   removeBtTorrent: vi.fn(),
@@ -29,6 +30,8 @@ const completed = {
   totalSize: 2048,
   createdAt: '2026-12-03T01:00:00Z',
   completedAt: '2026-12-03T02:00:00Z',
+  paused: false,
+  overQuota: false,
 };
 const downloading = {
   ...completed,
@@ -45,6 +48,7 @@ beforeEach(() => {
   for (const mock of Object.values(api)) mock.mockReset();
   api.getBtStatus.mockResolvedValue({ enabled: true, configured: true });
   api.listBtTorrents.mockResolvedValue([completed, downloading]);
+  api.getBtQuota.mockResolvedValue({ quotaBytes: 4096, maxActive: 2, usedBytes: 2048, active: 1, torrents: 2, exempt: false });
 });
 
 function renderPage() {
@@ -68,6 +72,9 @@ it('lists only the user torrents with progress, problems, and an open link once 
   if (finished === undefined || running === undefined) throw new Error('expected two torrents');
   expect(within(finished).getByRole('link', { name: 'Open' })).toHaveAttribute('href', `/app/bt/${completed.id}`);
   expect(within(running).queryByRole('link', { name: 'Open' })).not.toBeInTheDocument();
+  expect(within(running).getByRole('link', { name: 'Watch while downloading' })).toHaveAttribute('href', `/app/bt/${downloading.id}`);
+  expect(screen.getByRole('progressbar', { name: 'Storage used' })).toHaveAttribute('aria-valuenow', '50');
+  expect(screen.getByText(/2\.0 KiB \/ 4\.0 KiB/u)).toBeVisible();
   expect(within(running).getByText('Downloader offline')).toBeVisible();
   expect(within(running).getByText(/42%/u)).toBeVisible();
 });

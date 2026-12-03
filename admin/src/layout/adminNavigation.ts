@@ -6,6 +6,7 @@ import {
   ListTodo,
   Logs,
   LayoutDashboard,
+  Magnet,
   Megaphone,
   MonitorDown,
   Palette,
@@ -43,6 +44,7 @@ export const adminNavigation: readonly AdminNavigationGroup[] = [
     items: [
       { labelKey: 'admin.navigation.tasks', to: '/admin/tasks', icon: ListTodo },
       { labelKey: 'admin.navigation.downloads', to: '/admin/downloads', icon: HardDriveDownload },
+      { labelKey: 'admin.navigation.bt', to: '/admin/bt', icon: Magnet },
       { labelKey: 'admin.navigation.logs', to: '/admin/logs', icon: Logs },
     ],
   },

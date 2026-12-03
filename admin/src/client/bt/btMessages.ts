@@ -19,6 +19,9 @@ export function btErrorMessage(error: unknown, tr: Translate): string {
       case 'Unreachable': return tr('The downloader cannot be reached right now.', '暂时无法连接下载器。');
       case 'FileUnavailable': return tr('The file is not available on the server.', '服务器上找不到该文件。');
       case 'NotFound': return tr('This torrent is no longer in your list.', '该种子已不在你的列表中。');
+      case 'QuotaExceeded': return tr('This torrent does not fit in your storage quota. Remove some torrents first.', '该种子超出你的容量配额，请先移除一些种子。');
+      case 'TooManyActive': return tr('You have reached the number of downloads allowed at once. Wait for one to finish.', '同时下载的种子数已达上限，请等待其他下载完成。');
+      case 'NotYetAvailable': return tr('This part has not been downloaded yet. Try again in a moment.', '这一部分还没下载好，请稍后再试。');
       default: break;
     }
   }

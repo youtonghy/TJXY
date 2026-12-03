@@ -25,6 +25,7 @@ const AiSettingsPage = lazyComponent(() => import('./settings/AiSettingsPage'), 
 const AboutPage = lazyComponent(() => import('./settings/AboutPage'), 'AboutPage');
 const AnnouncementsPage = lazyComponent(() => import('./announcements/AnnouncementsPage'), 'AnnouncementsPage');
 const ClientReleasesPage = lazyComponent(() => import('./clientReleases/ClientReleasesPage'), 'ClientReleasesPage');
+const BtAdminPage = lazyComponent(() => import('./bt/BtAdminPage'), 'BtAdminPage');
 const DownloadsPage = lazyComponent(() => import('./downloads/DownloadsPage'), 'DownloadsPage');
 const ClientApp = lazyComponent(() => import('./client/ClientApp'), 'ClientApp');
 const GoogleDrivePage = lazyComponent(() => import('./storage/GoogleDrivePage'), 'GoogleDrivePage');
@@ -138,6 +139,7 @@ function ApplicationRoutes() {
                 <Route element={<ClientReleasesPage />} path="/client-releases" />
                 <Route element={<TasksPage />} path="/tasks" />
                 <Route element={<DownloadsPage />} path="/downloads" />
+                <Route element={<BtAdminPage />} path="/bt" />
                 <Route element={<LogsPage />} path="/logs" />
                 <Route element={<LibrariesPage />} path="/libraries" />
                 <Route element={<LibraryEditPage />} path="/libraries/:id" />

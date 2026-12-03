@@ -3,9 +3,11 @@ import {
   BtApiError,
   addBtTorrent,
   getBtTorrentFiles,
-  issueBtStreamUrl,
+  getBtQuota,
+  issueBtStream,
   listBtTorrents,
   removeBtTorrent,
+  saveBtPosition,
 } from './btApi';
 
 vi.mock('../api/clientApi', async (importOriginal) => {
@@ -27,6 +29,8 @@ const torrent = {
   TotalSize: 10,
   CreatedAt: '2026-12-03T01:00:00Z',
   CompletedAt: '2026-12-03T02:00:00Z',
+  Paused: false,
+  OverQuota: false,
 };
 
 function json(status: number, body: unknown): Response {
@@ -42,13 +46,22 @@ it('maps torrents and files strictly', async () => {
     .mockResolvedValueOnce(json(200, { Items: [torrent] }))
     .mockResolvedValueOnce(json(200, {
       Torrent: torrent,
-      Items: [{ Id: FILE_ID, Path: 'Some Show/e01.mp4', Size: 10, MediaKind: 'Video' }],
+      Items: [{
+        Id: FILE_ID,
+        Path: 'Some Show/e01.mp4',
+        Size: 10,
+        MediaKind: 'Video',
+        Completed: 10,
+        Available: 10,
+        Playable: true,
+        Position: { PositionTicks: 50, DurationTicks: 100, Played: false, UpdatedAt: '2026-12-03T03:00:00Z' },
+      }],
     }))
     .mockResolvedValueOnce(json(200, { Items: [{ ...torrent, State: 'Unknown' }] }));
 
   await expect(listBtTorrents()).resolves.toEqual([expect.objectContaining({ id: TORRENT_ID, state: 'Completed' })]);
   await expect(getBtTorrentFiles(TORRENT_ID)).resolves.toMatchObject({
-    files: [{ id: FILE_ID, path: 'Some Show/e01.mp4', mediaKind: 'Video' }],
+    files: [{ id: FILE_ID, path: 'Some Show/e01.mp4', mediaKind: 'Video', playable: true, position: { positionTicks: 50, durationTicks: 100, played: false } }],
   });
   await expect(listBtTorrents()).rejects.toMatchObject({ kind: 'invalid-response' });
   expect(fetchMock).toHaveBeenNthCalledWith(2, `/Bt/Torrents/${TORRENT_ID}/Files`, {});
@@ -84,11 +97,27 @@ it('encodes torrent files and refuses oversized ones before upload', async () =>
 
 it('returns an absolute ticket URL only for the requested file', async () => {
   fetchMock
-    .mockResolvedValueOnce(json(200, { StreamUrl: `/Bt/Files/${FILE_ID}/stream?PlaybackTicket=abc`, ExpiresAt: '2026-12-03T08:00:00Z' }))
+    .mockResolvedValueOnce(json(200, { StreamUrl: `/Bt/Files/${FILE_ID}/stream?PlaybackTicket=abc`, ExpiresAt: '2026-12-03T08:00:00Z', SequentialDownload: true }))
     .mockResolvedValueOnce(json(200, { StreamUrl: 'https://evil.example/x', ExpiresAt: '2026-12-03T08:00:00Z' }));
 
-  await expect(issueBtStreamUrl(FILE_ID)).resolves.toBe(`${window.location.origin}/Bt/Files/${FILE_ID}/stream?PlaybackTicket=abc`);
-  await expect(issueBtStreamUrl(FILE_ID)).rejects.toMatchObject({ kind: 'invalid-response' });
+  await expect(issueBtStream(FILE_ID)).resolves.toEqual({
+    url: `${window.location.origin}/Bt/Files/${FILE_ID}/stream?PlaybackTicket=abc`,
+    sequentialDownload: true,
+  });
+  await expect(issueBtStream(FILE_ID)).rejects.toMatchObject({ kind: 'invalid-response' });
+});
+
+it('reads the quota and saves positions in whole ticks', async () => {
+  fetchMock
+    .mockResolvedValueOnce(json(200, { QuotaBytes: 100, MaxActive: null, UsedBytes: 40, Active: 1, Torrents: 2, Exempt: false }))
+    .mockResolvedValueOnce(json(200, { PositionTicks: 0, DurationTicks: 100, Played: true, UpdatedAt: '2026-12-03T03:00:00Z' }));
+
+  await expect(getBtQuota()).resolves.toEqual({ quotaBytes: 100, maxActive: null, usedBytes: 40, active: 1, torrents: 2, exempt: false });
+  await expect(saveBtPosition(FILE_ID, 96.4, 100)).resolves.toEqual({ positionTicks: 0, durationTicks: 100, played: true });
+  expect(fetchMock).toHaveBeenLastCalledWith(`/Bt/Files/${FILE_ID}/Position`, {
+    method: 'PUT',
+    body: JSON.stringify({ PositionTicks: 96, DurationTicks: 100 }),
+  });
 });
 
 it('removes by id and validates ids locally', async () => {

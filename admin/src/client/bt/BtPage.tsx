@@ -1,5 +1,5 @@
 import { Alert, Button, Card, Chip, Label, ProgressBar, Radio, RadioGroup, TextArea, TextField } from '@heroui/react';
-import { FolderOpen, Plus, RefreshCw, Trash2 } from 'lucide-react';
+import { FolderOpen, Play, Plus, RefreshCw, Trash2 } from 'lucide-react';
 import { useEffect, useState } from 'react';
 import { Link } from 'react-router-dom';
 import { formatBytes } from '../../clientReleases/releaseFormat';
@@ -9,9 +9,11 @@ import {
   BtApiError,
   MAX_TORRENT_FILE_BYTES,
   addBtTorrent,
+  getBtQuota,
   getBtStatus,
   listBtTorrents,
   removeBtTorrent,
+  type BtQuota,
   type BtStatus,
   type BtTorrent,
   type BtTorrentState,
@@ -33,6 +35,7 @@ export function BtPage() {
   const tr = useTranslate();
   const [status, setStatus] = useState<BtStatus>();
   const [torrents, setTorrents] = useState<BtTorrent[]>();
+  const [quota, setQuota] = useState<BtQuota>();
   const [loadError, setLoadError] = useState<unknown>();
   const [refreshKey, setRefreshKey] = useState(0);
   const load = () => { setRefreshKey((key) => key + 1); };
@@ -41,10 +44,13 @@ export function BtPage() {
     let active = true;
     void getBtStatus()
       .then(async (nextStatus) => {
-        const nextTorrents = nextStatus.enabled ? await listBtTorrents() : [];
+        const [nextTorrents, nextQuota] = nextStatus.enabled
+          ? await Promise.all([listBtTorrents(), getBtQuota()])
+          : [[], undefined];
         if (!active) return;
         setStatus(nextStatus);
         setTorrents(nextTorrents);
+        setQuota(nextQuota);
         setLoadError(undefined);
       })
       .catch((error: unknown) => { if (active) setLoadError(error); });
@@ -82,11 +88,37 @@ export function BtPage() {
               <Alert.Content><Alert.Description>{tr('An administrator has not set up BT downloads yet, so new torrents cannot be added.', '管理员尚未配置 BT 下载，暂时无法添加新种子。')}</Alert.Description></Alert.Content>
             </Alert>
           )}
+          {quota !== undefined && !quota.exempt && <QuotaCard quota={quota} />}
           {status.configured && <AddTorrentCard onAdded={load} />}
           <TorrentList onChanged={load} torrents={torrents ?? []} />
         </>
       )}
     </div>
+  );
+}
+
+function QuotaCard({ quota }: { quota: BtQuota }) {
+  const tr = useTranslate();
+  const limit = quota.quotaBytes;
+  const fraction = limit === null ? 0 : limit === 0 ? 1 : Math.min(1, quota.usedBytes / limit);
+  return (
+    <Card>
+      <Card.Content className="space-y-2">
+        <div className="flex flex-wrap items-baseline justify-between gap-2 text-sm">
+          <span className="font-medium">{tr('Storage used', '已用容量')}</span>
+          <span className="tabular-nums text-muted">
+            {`${formatBytes(quota.usedBytes)} / ${limit === null ? tr('unlimited', '不限') : formatBytes(limit)}`}
+            {quota.maxActive !== null && ` · ${tr('downloading', '下载中')} ${String(quota.active)} / ${String(quota.maxActive)}`}
+          </span>
+        </div>
+        {limit !== null && (
+          <ProgressBar aria-label={tr('Storage used', '已用容量')} color={fraction >= 1 ? 'danger' : fraction > 0.85 ? 'warning' : 'accent'} size="sm" value={fraction * 100}>
+            <ProgressBar.Track><ProgressBar.Fill /></ProgressBar.Track>
+          </ProgressBar>
+        )}
+        <p className="text-xs text-muted">{tr('Every torrent in your list counts with its full size, even when it is shared with others.', '列表中的每个种子都按完整大小计入，即使与他人共享。')}</p>
+      </Card.Content>
+    </Card>
   );
 }
 
@@ -198,6 +230,11 @@ function TorrentList({ torrents, onChanged }: { torrents: BtTorrent[]; onChanged
                       <FolderOpen aria-hidden="true" className="size-4" />{tr('Open', '打开')}
                     </Link>
                   )}
+                  {torrent.state === 'Downloading' && (
+                    <Link className="inline-flex items-center gap-1 rounded-md px-2 py-1 text-sm font-medium text-accent hover:bg-default" to={`/app/bt/${torrent.id}`}>
+                      <Play aria-hidden="true" className="size-4" />{tr('Watch while downloading', '边下边播')}
+                    </Link>
+                  )}
                   <RemoveButton onRemoved={onChanged} torrent={torrent} />
                 </div>
               </div>
@@ -207,6 +244,13 @@ function TorrentList({ torrents, onChanged }: { torrents: BtTorrent[]; onChanged
                 </ProgressBar>
               )}
               {torrent.problem !== null && <p className="text-sm text-danger">{btProblemLabel(torrent.problem, tr)}</p>}
+              {torrent.state === 'Downloading' && torrent.paused && (
+                <p className="text-sm text-warning">
+                  {torrent.overQuota
+                    ? tr('Paused: this torrent does not fit in your storage quota. Remove other torrents or ask an administrator.', '已暂停：该种子超出你的容量配额。请移除其他种子，或联系管理员。')
+                    : tr('Paused by an administrator.', '已被管理员暂停。')}
+                </p>
+              )}
             </Card.Content>
           </Card>
         </li>

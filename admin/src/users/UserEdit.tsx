@@ -37,7 +37,8 @@ import {
 } from 'react';
 
 import type { UserRecord } from '../api/types';
-import { getBtAccess, setBtAccess } from '../downloads/btSpaceApi';
+import { getBtUser, saveBtUser, type BtUserDetail } from '../bt/btAdminApi';
+import { formatBytes, GIB, parseCountText, parseUnitText, toUnitText } from '../bt/btFormat';
 import { AsyncContent } from '../ui/AsyncContent';
 import { ConfirmDialog } from '../ui/ConfirmDialog';
 import { PageHeader } from '../ui/PageHeader';
@@ -223,49 +224,82 @@ export function PolicyPanel({ record, onSaved }: PanelProps) {
 }
 
 export function BtAccessPanel({ record }: { record: UserRecord }) {
-  const [enabled, setEnabled] = useState<boolean>();
+  const [detail, setDetail] = useState<BtUserDetail>();
+  const [enabled, setEnabled] = useState(false);
+  const [quota, setQuota] = useState('');
+  const [maxActive, setMaxActive] = useState('');
   const [loadFailed, setLoadFailed] = useState(false);
   const notify = useNotify();
   const [state, run] = useSectionCommand();
+  const isAdministrator = record.Policy.IsAdministrator;
 
   useEffect(() => {
     let active = true;
-    void getBtAccess(record.id)
-      .then((value) => { if (active) setEnabled(value); })
+    void getBtUser(record.id)
+      .then((value) => {
+        if (!active) return;
+        setDetail(value);
+        setEnabled(value.enabled);
+        setQuota(toUnitText(value.quotaOverride, GIB));
+        setMaxActive(value.maxActiveOverride === null ? '' : String(value.maxActiveOverride));
+      })
       .catch(() => { if (active) setLoadFailed(true); });
     return () => { active = false; };
   }, [record.id]);
 
+  const quotaBytes = parseUnitText(quota, GIB);
+  const maxActiveCount = parseCountText(maxActive);
+  const invalid = quotaBytes === undefined || maxActiveCount === undefined;
+
   const submit = (event: SyntheticEvent<HTMLFormElement, SubmitEvent>) => {
     event.preventDefault();
-    if (enabled === undefined) return;
+    if (detail === undefined || invalid) return;
     void run(async () => {
-      await setBtAccess(record.id, enabled);
+      setDetail(await saveBtUser(record.id, enabled, quotaBytes, maxActiveCount));
       notify('BT download access updated.', { type: 'success' });
     });
   };
 
   return (
     <CommandSection
-      description={record.Policy.IsAdministrator
-        ? 'Administrators can always use BT downloads.'
+      description={isAdministrator
+        ? 'Administrators can always use BT downloads and have no quota.'
         : 'Let this user add torrents and watch them in their own BT download space. Turning it off keeps their torrents.'}
       icon={<HardDriveDownload aria-hidden="true" className="size-4" />}
       title="BT downloads"
     >
-      <form className="max-w-lg space-y-4" onSubmit={submit}>
+      <form className="max-w-lg space-y-4" noValidate onSubmit={submit}>
         {loadFailed ? (
           <CommandError error={new Error('BT access could not be loaded.')} />
         ) : (
-          <PolicySwitch
-            isDisabled={state.pending || enabled === undefined}
-            isSelected={enabled ?? false}
-            label="Allow BT downloads"
-            onChange={setEnabled}
-          />
+          <>
+            <PolicySwitch
+              isDisabled={state.pending || detail === undefined}
+              isSelected={enabled}
+              label="Allow BT downloads"
+              onChange={setEnabled}
+            />
+            <div className="grid gap-4 sm:grid-cols-2">
+              <TextField fullWidth isInvalid={quotaBytes === undefined} name="bt-quota">
+                <Label>Storage quota (GiB)</Label>
+                <Input disabled={state.pending || detail === undefined} inputMode="decimal" onChange={(event) => { setQuota(event.currentTarget.value); }} placeholder="Default" value={quota} />
+                <FieldError>Enter a number of GiB, or leave blank for the default.</FieldError>
+              </TextField>
+              <TextField fullWidth isInvalid={maxActiveCount === undefined} name="bt-max-active">
+                <Label>Active downloads at once</Label>
+                <Input disabled={state.pending || detail === undefined} inputMode="numeric" onChange={(event) => { setMaxActive(event.currentTarget.value); }} placeholder="Default" value={maxActive} />
+                <FieldError>Enter a whole number, or leave blank for the default.</FieldError>
+              </TextField>
+            </div>
+            {detail !== undefined && (
+              <p className="text-sm text-muted">
+                {`Using ${formatBytes(detail.usedBytes)} in ${String(detail.torrents)} torrents, ${String(detail.active)} downloading. Blank fields use the defaults from BT management.`}
+              </p>
+            )}
+          </>
         )}
         <CommandError error={state.error} />
-        <Button aria-busy={state.pending} isDisabled={state.pending || enabled === undefined} type="submit">
+        <Button aria-busy={state.pending} isDisabled={state.pending || detail === undefined || invalid} type="submit">
           <Save aria-hidden="true" className="size-4" />
           <span className="inline-flex min-h-5 items-center">Save BT access</span>
         </Button>
