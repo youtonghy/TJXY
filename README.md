@@ -232,6 +232,28 @@ deletes downloaded files, and seeding is left to the downloader.
 - Downloader addresses may be private LAN `http://` URLs; only administrators
   can configure them.
 
+#### Personal BT Downloads
+
+Users can also add torrents in the app under **BT downloads** and watch the
+files there. This space is separate from the media libraries: its content is
+never scanned, matched, or shown on the home page, in search, or in rankings.
+
+- Set it up under **Operations → Downloads → BT space**: pick a downloader and
+  an existing folder on the TJXY host that neither contains nor sits inside a
+  library folder. The downloader's path mapping applies to this folder.
+- Administrators can always use it; enable other users on their edit page
+  (**BT downloads**). Turning it off keeps their torrents.
+- Each torrent is saved once in `<folder>/<info-hash>/`. When several users add
+  the same torrent it is downloaded once and shared; ownership is kept only in
+  the database, so users never see each other's lists.
+- When the last owner removes a torrent, TJXY asks the downloader to remove it
+  **and delete its files**. Administrators can remove a torrent for everyone.
+- Files can be played once the whole torrent finishes. Playback is direct (no
+  transcoding), so browsers may not play every format; the desktop app plays
+  more. TJXY reads the files without following symbolic links.
+- A torrent already being downloaded into a library is rejected here, because a
+  downloader keeps one save folder per torrent.
+
 ### Operations and Upgrades
 
 ```bash
