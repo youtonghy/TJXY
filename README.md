@@ -209,6 +209,29 @@ strings. Posters are fetched cross-origin with the bearer token, so every
 address users may open, including the public URL, must be listed for those
 requests to be allowed; HTTPS pages ignore HTTP addresses.
 
+### Torrent Downloads
+
+Administrators can send torrents to Transmission or qBittorrent from
+**Operations → Downloads**. Add a downloader under the **Downloaders** tab
+(its Web UI address, username, and password), then use **Add torrent** with a
+magnet link or a `.torrent` file and choose a library, one of its local
+folders, and an optional sub-folder. TJXY polls the downloader every few
+seconds and, once the download finishes, queues a scan of that library folder
+so the new files appear without a manual scan. TJXY never moves, renames, or
+deletes downloaded files, and seeding is left to the downloader.
+
+- Passwords are encrypted with `TJXY_CREDENTIAL_KEYRING` and are never
+  returned by the API; the feature is unavailable without a keyring.
+- Only local filesystem library folders can be download targets.
+- When the downloader sees the media folders under a different path (Docker,
+  or another machine with a shared mount), fill in **Path mapping**: the path
+  as TJXY sees it and the same path as the downloader sees it.
+- Turn on the downloader's suffix for incomplete files (Transmission
+  "Append .part", qBittorrent "Append .!qB extension") so half-downloaded files
+  are not picked up early by real-time folder monitoring.
+- Downloader addresses may be private LAN `http://` URLs; only administrators
+  can configure them.
+
 ### Operations and Upgrades
 
 ```bash
