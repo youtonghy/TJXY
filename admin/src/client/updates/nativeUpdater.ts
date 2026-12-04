@@ -18,7 +18,11 @@ export interface NativeInstallRequest {
 }
 
 export interface NativeInstallResult {
-  outcome: 'restarting' | 'installer-opened';
+  /**
+   * `link-opened`: the shell opened `url` in the system browser instead of installing, as iOS
+   * does for unsigned IPA packages that users sign and install themselves.
+   */
+  outcome: 'restarting' | 'installer-opened' | 'link-opened';
 }
 
 export interface NativeUpdater {

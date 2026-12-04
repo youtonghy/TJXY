@@ -199,6 +199,43 @@ async fn universal_packages_serve_architectures_without_a_dedicated_release() {
 }
 
 #[tokio::test]
+async fn ios_clients_are_offered_unsigned_ipa_packages() {
+    let directory = tempfile::tempdir().unwrap();
+    let router = release_router(directory.path()).await;
+    let admin = login(router.clone(), "Admin").await;
+    let rejected = upload(
+        &router,
+        &admin,
+        "/Admin/ClientReleases?Platform=ios&Arch=universal&Version=1.2.0&FileName=TJXY.apk",
+        b"apk",
+    )
+    .await;
+    assert_eq!(rejected.status(), StatusCode::BAD_REQUEST);
+    let created = upload(
+        &router,
+        &admin,
+        "/Admin/ClientReleases?Platform=ios&Arch=universal&Version=1.2.0&FileName=TJXY-1.2.0.ipa&Latest=true",
+        b"ipa",
+    )
+    .await;
+    assert_eq!(created.status(), StatusCode::CREATED);
+    let check = json_body(
+        send(
+            &router,
+            Method::GET,
+            "/ClientUpdates/Latest?Platform=ios&Arch=arm64&CurrentVersion=1.0.0",
+            &admin,
+            None,
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(check["UpdateAvailable"], true);
+    assert_eq!(check["Latest"]["Platform"], "ios");
+    assert_eq!(check["Latest"]["FileName"], "TJXY-1.2.0.ipa");
+}
+
+#[tokio::test]
 async fn invalid_uploads_are_rejected_without_storing_files() {
     let directory = tempfile::tempdir().unwrap();
     let router = release_router(directory.path()).await;
@@ -206,7 +243,7 @@ async fn invalid_uploads_are_rejected_without_storing_files() {
     for uri in [
         "/Admin/ClientReleases?Platform=windows&Arch=x64&Version=1.0.0&FileName=TJXY.apk",
         "/Admin/ClientReleases?Platform=windows&Arch=x64&Version=1.0&FileName=TJXY.exe",
-        "/Admin/ClientReleases?Platform=ios&Arch=x64&Version=1.0.0&FileName=TJXY.ipa",
+        "/Admin/ClientReleases?Platform=tvos&Arch=x64&Version=1.0.0&FileName=TJXY.ipa",
         "/Admin/ClientReleases?Platform=windows&Arch=x64&Version=1.0.0&FileName=../TJXY.exe",
         "/Admin/ClientReleases?Platform=windows&Arch=x64&Version=1.0.0&FileName=TJXY.exe&Extra=1",
     ] {

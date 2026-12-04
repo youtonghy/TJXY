@@ -39,7 +39,7 @@ import {
 import { formatBytes, guessTarget } from './releaseFormat';
 import { RepositorySyncPanel } from './RepositorySyncPanel';
 
-const PLATFORM_LABELS: Record<ClientPlatform, string> = { windows: 'Windows', macos: 'macOS', linux: 'Linux', android: 'Android' };
+const PLATFORM_LABELS: Record<ClientPlatform, string> = { windows: 'Windows', macos: 'macOS', linux: 'Linux', android: 'Android', ios: 'iOS' };
 
 export function ClientReleasesPage() {
   const tr = useTranslate();

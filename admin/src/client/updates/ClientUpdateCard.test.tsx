@@ -1,12 +1,12 @@
 import { render, screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
-import { checkClientUpdate } from '../../clientReleases/clientReleaseApi';
+import { checkClientUpdate, createClientDownloadLink } from '../../clientReleases/clientReleaseApi';
 import { ClientUpdateCard } from './ClientUpdateCard';
 import type { NativeUpdater } from './nativeUpdater';
 
 vi.mock('../../clientReleases/clientReleaseApi', async (importOriginal) => {
   const original = await importOriginal<typeof import('../../clientReleases/clientReleaseApi')>();
-  return { ...original, checkClientUpdate: vi.fn() };
+  return { ...original, checkClientUpdate: vi.fn(), createClientDownloadLink: vi.fn() };
 });
 vi.mock('../auth/clientSession', () => ({ getClientToken: () => 'token-1' }));
 vi.mock('../api/apiBase', () => ({ getApiBaseUrl: () => 'https://media.example', resolveApiUrl: (path: string, base: string) => `${base}${path}` }));
@@ -55,4 +55,25 @@ it('shows native install failures', async () => {
 
   await user.click(await screen.findByRole('button', { name: 'Download and install' }));
   expect(await screen.findByText('下载更新失败')).toBeVisible();
+});
+
+it('opens a short-lived IPA link in the browser on iOS instead of installing', async () => {
+  const install = vi.fn<NativeUpdater['install']>().mockResolvedValue({ outcome: 'link-opened' });
+  window.tjxyUpdater = { getAppInfo: () => Promise.resolve({ platform: 'ios', arch: 'universal', version: '1.0.0' }), install };
+  vi.mocked(checkClientUpdate).mockResolvedValue({ updateAvailable: true, latest: { ...latest, platform: 'ios', arch: 'universal', fileName: 'TJXY-1.1.0.ipa' } });
+  vi.mocked(createClientDownloadLink).mockResolvedValue({ url: `/ClientUpdates/${id}/Download?Ticket=${'d'.repeat(64)}`, expiresInSeconds: 300 });
+  render(<ClientUpdateCard />);
+  const user = userEvent.setup();
+
+  expect(await screen.findByText(/unsigned IPA packages/u)).toBeVisible();
+  await user.click(screen.getByRole('button', { name: 'Download IPA in browser' }));
+
+  await waitFor(() => {
+    expect(install).toHaveBeenCalledWith(expect.objectContaining({
+      url: `https://media.example/ClientUpdates/${id}/Download?Ticket=${'d'.repeat(64)}`,
+      headers: {},
+      fileName: 'TJXY-1.1.0.ipa',
+    }));
+  });
+  expect(await screen.findByText(/opened in your browser/u)).toBeVisible();
 });

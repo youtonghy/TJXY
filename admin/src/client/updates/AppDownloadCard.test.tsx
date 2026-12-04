@@ -63,7 +63,9 @@ it('detects the platform and orders packages for it', () => {
   expect(detectPlatform('Mozilla/5.0 (Linux; Android 14; Pixel 8)')).toBe('android');
   expect(detectPlatform('Mozilla/5.0 (Macintosh; Intel Mac OS X 14_0)')).toBe('macos');
   expect(detectPlatform('Mozilla/5.0 (X11; Linux x86_64)')).toBe('linux');
-  expect(detectPlatform('Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X)')).toBeNull();
+  expect(detectPlatform('Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X)')).toBe('ios');
+  expect(detectPlatform('Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7)', 5)).toBe('ios');
+  expect(detectPlatform('Mozilla/5.0 (PlayStation 5)')).toBeNull();
   const macX64 = release('018f17ac-4e99-7ec5-b4fd-8f15ca9f4f13', 'macos', 'x64');
   expect(orderReleases([windows, macX64, mac], 'macos').map((item) => item.id)).toEqual([mac.id, macX64.id, windows.id]);
 });

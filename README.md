@@ -66,7 +66,7 @@ controlled separately by `TJXY_LEGACY_AUTH`.
   discovery grounded in the authenticated user's visible catalog and history.
 - **Multiple databases:** use SQLite, PostgreSQL, or MySQL; PostgreSQL can be
   provisioned automatically by `tjxy-setup`.
-- **Client updates:** administrators upload desktop and Android installers under
+- **Client updates:** administrators upload desktop, Android, and unsigned iOS (`.ipa`) installers under
   *Client releases* and mark the latest version per platform and architecture.
   Packages are stored in `<assets dir>/client-releases` (2 GiB per upload).
   Signed-in native clients check `GET /ClientUpdates/Latest` and download
@@ -81,6 +81,9 @@ controlled separately by `TJXY_LEGACY_AUTH`.
   token is stored encrypted with the credential keyring and never reaches
   clients. Signed-in browser users get a download card on the home page that
   fetches a 5-minute link from `POST /ClientUpdates/{id}/DownloadLink`.
+  iOS cannot install unsigned packages itself, so the iOS app and the home page
+  open that link in the browser; users sign and install the IPA with a
+  sideloading tool such as AltStore, SideStore, or ESign.
 - **Operational tooling:** health checks, structured rotating logs, a diagnostic
   TUI, Docker health checks, and persistent installation configuration.
 

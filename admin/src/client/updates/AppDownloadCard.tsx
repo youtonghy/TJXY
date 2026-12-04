@@ -8,7 +8,7 @@ import { useTranslate } from '../../settings/i18n';
 import { detectPlatform, orderReleases } from './appDownload';
 import { getNativeUpdater } from './nativeUpdater';
 
-const PLATFORM_LABELS: Record<ClientPlatform, string> = { windows: 'Windows', macos: 'macOS', linux: 'Linux', android: 'Android' };
+const PLATFORM_LABELS: Record<ClientPlatform, string> = { windows: 'Windows', macos: 'macOS', linux: 'Linux', android: 'Android', ios: 'iOS' };
 
 /** Lets signed-in browser users download the desktop or Android app published on this server. */
 export function AppDownloadCard() {
@@ -23,7 +23,7 @@ function DownloadCard() {
   const [pendingId, setPendingId] = useState<string | null>(null);
   const [failed, setFailed] = useState(false);
   const [copied, setCopied] = useState(false);
-  const platform = typeof navigator === 'undefined' ? null : detectPlatform(navigator.userAgent);
+  const platform = typeof navigator === 'undefined' ? null : detectPlatform(navigator.userAgent, navigator.maxTouchPoints);
   const serverAddress = getApiBaseUrl();
 
   useEffect(() => {
@@ -82,6 +82,7 @@ function DownloadCard() {
             </Button>
           ))}
         </div>
+        {items.some((release) => release.platform === 'ios') && <p className="text-xs text-muted">{tr('The iOS package is unsigned. Sign and install it with a sideloading tool such as AltStore, SideStore, or ESign; how long it keeps working depends on your signing certificate.', 'iOS 安装包未签名，请用 AltStore、SideStore、轻松签等侧载工具签名后安装；可使用多久取决于你的签名证书。')}</p>}
         {serverAddress.length > 0 && (
           <div className="flex flex-wrap items-center gap-2 text-sm">
             <span className="text-muted">{tr('Server address', '服务器地址')}</span>

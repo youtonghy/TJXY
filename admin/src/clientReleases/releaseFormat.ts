@@ -4,7 +4,7 @@ import { CLIENT_PLATFORMS, packageExtension, type ClientArch, type ClientPlatfor
 export function guessTarget(fileName: string): { platform?: ClientPlatform; arch?: ClientArch; version?: string } {
   const lower = fileName.toLowerCase();
   const platform = CLIENT_PLATFORMS.find((item) => packageExtension(item, fileName) !== null);
-  const arch: ClientArch | undefined = platform === 'android' ? 'universal' : /arm64|aarch64/u.test(lower) ? 'arm64' : /x64|amd64|x86_64/u.test(lower) ? 'x64' : undefined;
+  const arch: ClientArch | undefined = platform === 'android' || platform === 'ios' ? 'universal' : /arm64|aarch64/u.test(lower) ? 'arm64' : /x64|amd64|x86_64/u.test(lower) ? 'x64' : undefined;
   const version = /\d+\.\d+\.\d+/u.exec(fileName)?.[0];
   return { ...(platform === undefined ? {} : { platform }), ...(arch === undefined ? {} : { arch }), ...(version === undefined ? {} : { version }) };
 }

@@ -10,7 +10,7 @@ import {
   validUuid,
 } from '../api/responseValidation';
 
-export const CLIENT_PLATFORMS = ['windows', 'macos', 'linux', 'android'] as const;
+export const CLIENT_PLATFORMS = ['windows', 'macos', 'linux', 'android', 'ios'] as const;
 export const CLIENT_ARCHES = ['x64', 'arm64', 'universal'] as const;
 export type ClientPlatform = typeof CLIENT_PLATFORMS[number];
 export type ClientArch = typeof CLIENT_ARCHES[number];
@@ -21,6 +21,7 @@ export const CLIENT_PACKAGE_EXTENSIONS: Record<ClientPlatform, readonly string[]
   macos: ['dmg', 'zip'],
   linux: ['appimage', 'deb', 'rpm'],
   android: ['apk'],
+  ios: ['ipa'],
 };
 
 const MAX_NOTES_LENGTH = 8_000;

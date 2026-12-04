@@ -246,6 +246,7 @@ fn classify(name: &str) -> Option<(ClientPlatform, ClientArch, String, u8)> {
         "deb" => (ClientPlatform::Linux, 1),
         "rpm" => (ClientPlatform::Linux, 2),
         "apk" => (ClientPlatform::Android, 0),
+        "ipa" => (ClientPlatform::Ios, 0),
         _ => return None,
     };
     let extension = client_package_extension(platform, name)?;
@@ -258,7 +259,9 @@ fn classify(name: &str) -> Option<(ClientPlatform, ClientArch, String, u8)> {
     } else {
         match platform {
             ClientPlatform::Windows | ClientPlatform::Linux => ClientArch::X64,
-            ClientPlatform::Macos | ClientPlatform::Android => ClientArch::Universal,
+            ClientPlatform::Macos | ClientPlatform::Android | ClientPlatform::Ios => {
+                ClientArch::Universal
+            }
         }
     };
     Some((platform, arch, extension, rank))
@@ -794,6 +797,7 @@ mod tests {
             asset(7, "TJXY-1.2.0.apk"),
             asset(8, "source.zip"),
             asset(9, "TJXY 1.2.0 (beta).exe"),
+            asset(10, "TJXY-1.2.0.ipa"),
         ];
         let selected = select_packages(&assets)
             .into_iter()
@@ -809,6 +813,7 @@ mod tests {
             selected,
             [
                 ("android", "universal", 7),
+                ("ios", "universal", 10),
                 ("linux", "x64", 5),
                 ("macos", "arm64", 4),
                 ("windows", "x64", 2),

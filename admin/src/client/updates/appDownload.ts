@@ -1,11 +1,15 @@
 import type { ClientPlatform, ClientRelease } from '../../clientReleases/clientReleaseApi';
 
 /** Preferred architecture per platform when the browser does not say. */
-const DEFAULT_ARCH: Record<ClientPlatform, string> = { windows: 'x64', macos: 'arm64', linux: 'x64', android: 'universal' };
+const DEFAULT_ARCH: Record<ClientPlatform, string> = { windows: 'x64', macos: 'arm64', linux: 'x64', android: 'universal', ios: 'universal' };
 
-/** Platform of the current browser, or `null` where no app is published (iOS, unknown). */
-export function detectPlatform(userAgent: string): ClientPlatform | null {
-  if (/iPhone|iPad|iPod/u.test(userAgent)) return null;
+/**
+ * Platform of the current browser, or `null` when unknown. iPadOS Safari reports a Mac user agent,
+ * so a touch-capable "Mac" counts as iOS.
+ */
+export function detectPlatform(userAgent: string, maxTouchPoints = 0): ClientPlatform | null {
+  if (/iPhone|iPad|iPod/u.test(userAgent)) return 'ios';
+  if (userAgent.includes('Macintosh') && maxTouchPoints > 1) return 'ios';
   if (userAgent.includes('Android')) return 'android';
   if (userAgent.includes('Windows')) return 'windows';
   if (/Macintosh|Mac OS X/u.test(userAgent)) return 'macos';

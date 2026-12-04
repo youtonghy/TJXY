@@ -22,6 +22,8 @@ pub enum ClientPlatform {
     Macos,
     Linux,
     Android,
+    /// Unsigned IPA packages that users sign with their own sideloading tool.
+    Ios,
 }
 
 impl ClientPlatform {
@@ -32,6 +34,7 @@ impl ClientPlatform {
             Self::Macos => "macos",
             Self::Linux => "linux",
             Self::Android => "android",
+            Self::Ios => "ios",
         }
     }
 
@@ -43,6 +46,7 @@ impl ClientPlatform {
             "macos" => Some(Self::Macos),
             "linux" => Some(Self::Linux),
             "android" => Some(Self::Android),
+            "ios" => Some(Self::Ios),
             _ => None,
         }
     }
@@ -55,6 +59,7 @@ impl ClientPlatform {
             Self::Macos => &["dmg", "zip"],
             Self::Linux => &["appimage", "deb", "rpm"],
             Self::Android => &["apk"],
+            Self::Ios => &["ipa"],
         }
     }
 }
@@ -975,6 +980,11 @@ mod tests {
             client_package_extension(ClientPlatform::Linux, "TJXY-1.0.0.AppImage"),
             Some("appimage".to_owned())
         );
+        assert_eq!(
+            client_package_extension(ClientPlatform::Ios, "TJXY-1.0.0.ipa"),
+            Some("ipa".to_owned())
+        );
+        assert_eq!(ClientPlatform::parse("ios"), Some(ClientPlatform::Ios));
         for (platform, name) in [
             (ClientPlatform::Android, "TJXY.exe"),
             (ClientPlatform::Windows, "../TJXY.exe"),
