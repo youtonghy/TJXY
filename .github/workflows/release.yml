@@ -1,14 +1,15 @@
 name: Release
 
 on:
-  push:
-    branches:
-      - main
+  schedule:
+    # Nightly pre-release at 04:00 Taipei time, only when main has new commits.
+    - cron: '0 4 * * *'
+      timezone: Asia/Taipei
   workflow_dispatch:
     inputs:
       version:
-        description: Version to publish from main, for example 0.2.0
-        required: true
+        description: Version to publish from main, for example 0.2.0. Leave empty to run the nightly check now.
+        required: false
         type: string
 
 permissions:
@@ -21,12 +22,13 @@ concurrency:
 env:
   RUST_VERSION: 1.88.0
   RELEASE_INPUT: ${{ inputs.version }}
-  SOURCE_REF: ${{ github.event_name == 'workflow_dispatch' && 'main' || github.sha }}
+  SOURCE_REF: main
 
 jobs:
   validate:
     runs-on: ubuntu-24.04
     outputs:
+      should_release: ${{ steps.release.outputs.should_release }}
       release_version: ${{ steps.release.outputs.version }}
       release_tag: ${{ steps.release.outputs.tag }}
       source_sha: ${{ steps.source.outputs.sha }}
@@ -35,27 +37,45 @@ jobs:
         with:
           ref: ${{ env.SOURCE_REF }}
           fetch-depth: 0
-      - name: Resolve release version
-        id: release
-        run: |
-          if [ "$GITHUB_EVENT_NAME" = push ]; then
-            version="$(TZ=Asia/Taipei date '+beta%y%m%d%H%M')"
-          else
-            version="${RELEASE_INPUT#v}"
-          fi
-          if ! printf '%s\n' "$version" | grep -Eq '(^[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z.-]+)?$)|(^beta[0-9]{10}$)'; then
-            echo 'Version must be semantic or a beta build identifier, for example 0.2.0 or beta2608292011.' >&2
-            exit 1
-          fi
-          tag="v$version"
-          echo "version=$version" >> "$GITHUB_OUTPUT"
-          echo "tag=$tag" >> "$GITHUB_OUTPUT"
       - name: Pin release source
         id: source
         run: echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+      - name: Resolve release version
+        id: release
+        run: |
+          if [ -n "$RELEASE_INPUT" ]; then
+            version="${RELEASE_INPUT#v}"
+            if ! printf '%s\n' "$version" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z.-]+)?$'; then
+              echo 'Version must be semantic, for example 0.2.0.' >&2
+              exit 1
+            fi
+          else
+            # Nightly: compare main with the most recent automatic pre-release
+            # (nightly vYYYYMMDD, or a legacy vbetaYYMMDDHHmm tag).
+            version="$(TZ=Asia/Taipei date '+%Y%m%d')"
+            previous="$(git tag --list 'v[0-9]*' 'vbeta*' --sort=-creatordate \
+              | grep -E '^v([0-9]{8}|beta[0-9]{10})$' | head -n 1 || true)"
+            if [ -n "$previous" ]; then
+              new_commits="$(git rev-list --count "$previous..HEAD")"
+              echo "Previous nightly $previous; $new_commits new commit(s) on main."
+              if [ "$new_commits" -eq 0 ]; then
+                echo "should_release=false" >> "$GITHUB_OUTPUT"
+                echo "No new commits since $previous; skipping nightly release." >> "$GITHUB_STEP_SUMMARY"
+                exit 0
+              fi
+            fi
+            if git rev-parse -q --verify "refs/tags/v$version" >/dev/null; then
+              echo "Tag v$version already exists for another commit; a nightly runs at most once per day." >&2
+              exit 1
+            fi
+          fi
+          echo "should_release=true" >> "$GITHUB_OUTPUT"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "tag=v$version" >> "$GITHUB_OUTPUT"
 
   frontend:
     needs: validate
+    if: needs.validate.outputs.should_release == 'true'
     runs-on: ubuntu-24.04
     env:
       VITE_TJXY_VERSION: ${{ needs.validate.outputs.release_version }}
@@ -113,6 +133,7 @@ jobs:
 
   rust:
     needs: validate
+    if: needs.validate.outputs.should_release == 'true'
     runs-on: ubuntu-24.04
     env:
       CARGO_BUILD_JOBS: 2
