@@ -2,8 +2,9 @@
 //!
 //! A downloading file is served only up to the end of the contiguous downloaded run that starts
 //! at the requested offset, as reported by the client's piece map. When the requested offset is
-//! not downloaded yet the request waits briefly, then asks the player to retry. Every response
-//! body counts the bytes it actually sends as the viewer's streaming traffic.
+//! not downloaded yet the request waits briefly, then asks the player to retry. The download
+//! endpoint serves completed files only, as attachments named like the user's drive entry. Every
+//! response body counts the bytes it actually sends as the viewer's streaming traffic.
 
 use std::{
     io::SeekFrom,
@@ -24,7 +25,9 @@ use tokio::io::{AsyncReadExt as _, AsyncSeekExt as _};
 use tokio_util::io::ReaderStream;
 use uuid::Uuid;
 
-use super::{CONTENT_CACHE_AGE, bt_error_response, content_type, traffic::CountingStream};
+use super::{
+    CONTENT_CACHE_AGE, bt_error_response, content_type, percent_encode, traffic::CountingStream,
+};
 use crate::{
     AppState, auth,
     downloads::{DownloadService, DownloadServiceError},
@@ -135,7 +138,7 @@ pub(crate) async fn stream_get(
     RawQuery(query): RawQuery,
     AxumPath(file_id): AxumPath<Uuid>,
 ) -> Response {
-    serve(state, headers, query, file_id, false).await
+    serve(state, headers, query, file_id, Mode::Get, false).await
 }
 
 pub(crate) async fn stream_head(
@@ -144,7 +147,31 @@ pub(crate) async fn stream_head(
     RawQuery(query): RawQuery,
     AxumPath(file_id): AxumPath<Uuid>,
 ) -> Response {
-    serve(state, headers, query, file_id, true).await
+    serve(state, headers, query, file_id, Mode::Head, false).await
+}
+
+pub(crate) async fn download_get(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    RawQuery(query): RawQuery,
+    AxumPath(file_id): AxumPath<Uuid>,
+) -> Response {
+    serve(state, headers, query, file_id, Mode::Get, true).await
+}
+
+pub(crate) async fn download_head(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    RawQuery(query): RawQuery,
+    AxumPath(file_id): AxumPath<Uuid>,
+) -> Response {
+    serve(state, headers, query, file_id, Mode::Head, true).await
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Mode {
+    Get,
+    Head,
 }
 
 async fn serve(
@@ -152,8 +179,10 @@ async fn serve(
     headers: HeaderMap,
     raw_query: Option<String>,
     file_id: Uuid,
-    head_only: bool,
+    mode: Mode,
+    attachment: bool,
 ) -> Response {
+    let head_only = mode == Mode::Head;
     let Some(service) = state.downloads.clone() else {
         return StatusCode::SERVICE_UNAVAILABLE.into_response();
     };
@@ -186,6 +215,9 @@ async fn serve(
         Ok(None) => return StatusCode::NOT_FOUND.into_response(),
         Err(error) => return bt_error_response(&error.into()),
     };
+    if attachment && torrent.state != BtTorrentState::Completed {
+        return bt_error_response(&DownloadServiceError::BtNotComplete);
+    }
     let opened = match service.bt_open(&file, &torrent).await {
         Ok(opened) => opened,
         Err(error) => return bt_error_response(&error),
@@ -199,7 +231,48 @@ async fn serve(
         head_only,
         user_id,
     };
-    respond(&service, opened, &torrent, &file, &request).await
+    let mut response = respond(&service, opened, &torrent, &file, &request).await;
+    if attachment && response.status().is_success() {
+        let name = service
+            .bt()
+            .link_name(user_id, file_id)
+            .await
+            .ok()
+            .flatten()
+            .unwrap_or_else(|| {
+                file.relative_path
+                    .rsplit('/')
+                    .next()
+                    .unwrap_or("download")
+                    .to_owned()
+            });
+        if let Ok(value) = HeaderValue::from_str(&content_disposition(&name)) {
+            response
+                .headers_mut()
+                .insert(header::CONTENT_DISPOSITION, value);
+        }
+    }
+    response
+}
+
+/// `attachment` with an ASCII fallback name and the exact name in RFC 5987 form.
+fn content_disposition(name: &str) -> String {
+    let fallback = name
+        .chars()
+        .map(|character| {
+            if character.is_ascii_graphic() && character != '"' && character != '\\'
+                || character == ' '
+            {
+                character
+            } else {
+                '_'
+            }
+        })
+        .collect::<String>();
+    format!(
+        "attachment; filename=\"{fallback}\"; filename*=UTF-8''{}",
+        percent_encode(name)
+    )
 }
 
 struct RangeRequest<'a> {
@@ -316,4 +389,21 @@ fn not_yet_available() -> Response {
         .headers_mut()
         .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
     response
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn downloads_carry_a_safe_and_an_exact_file_name() {
+        assert_eq!(
+            content_disposition("Show \"1\".mkv"),
+            "attachment; filename=\"Show _1_.mkv\"; filename*=UTF-8''Show%20%221%22.mkv"
+        );
+        assert_eq!(
+            content_disposition("剧集.mkv"),
+            "attachment; filename=\"__.mkv\"; filename*=UTF-8''%E5%89%A7%E9%9B%86.mkv"
+        );
+    }
 }

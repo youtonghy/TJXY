@@ -109,6 +109,12 @@ pub(crate) enum DownloadServiceError {
     BtQuotaExceeded,
     #[error("the user is already downloading as many torrents as allowed")]
     BtTooManyActive,
+    #[error("the user used up their monthly BT traffic")]
+    BtTrafficExceeded,
+    #[error("only failed or missing torrents can be retried")]
+    BtNotRetryable,
+    #[error("the file is not completely downloaded yet")]
+    BtNotComplete,
     #[error("the requested part of the file is not downloaded yet")]
     BtNotYetAvailable,
     #[error("TJXY may not delete inside the BT folder")]
@@ -1204,12 +1210,16 @@ fn error_response(error: &DownloadServiceError) -> Response {
         DownloadServiceError::BtNotConfigured
         | DownloadServiceError::BtQuotaExceeded
         | DownloadServiceError::BtTooManyActive
+        | DownloadServiceError::BtTrafficExceeded
+        | DownloadServiceError::BtNotRetryable
+        | DownloadServiceError::BtNotComplete
         | DownloadServiceError::BtNotOrphan
         | DownloadServiceError::BtTorrentRemoving
         | DownloadServiceError::BtInLibrary
         | DownloadServiceError::BtRepository(
             tjxy_db::BtRepositoryError::RevisionConflict
-            | tjxy_db::BtRepositoryError::DuplicateTorrent,
+            | tjxy_db::BtRepositoryError::DuplicateTorrent
+            | tjxy_db::BtRepositoryError::NameTaken,
         )
         | DownloadServiceError::ClientDisabled
         | DownloadServiceError::AlreadyInOtherFolder

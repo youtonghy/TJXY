@@ -1,9 +1,10 @@
-use chrono::NaiveDate;
+use chrono::{NaiveDate, Utc};
 use sea_orm::DatabaseConnection;
 use sea_orm_migration::MigratorTrait;
 use tjxy_db::{
-    BtDefaults, BtMediaKind, BtRepository, BtRepositoryError, BtTorrentFilter, BtTorrentState,
-    BtTransfer, DownloadTaskProgress, Migrator, NewBtFile, NewBtTorrent,
+    BtAccessOverride, BtDefaults, BtMediaKind, BtNodeKind, BtPolicy, BtRepository,
+    BtRepositoryError, BtTorrentFilter, BtTorrentState, BtTransfer, DownloadTaskProgress, Migrator,
+    NewBtFile, NewBtTorrent,
 };
 use tjxy_test_support::test_database;
 use uuid::Uuid;
@@ -43,17 +44,35 @@ async fn settings_are_revision_guarded_and_access_is_idempotent() {
     assert!(bt.settings().await.unwrap().is_none());
     let client_id = Uuid::new_v4();
     let created = bt
-        .save_settings(client_id, "/srv/bt", &BtDefaults::default(), None)
+        .save_settings(
+            client_id,
+            "/srv/bt",
+            &BtDefaults::default(),
+            BtPolicy::default(),
+            None,
+        )
         .await
         .unwrap();
     assert_eq!(created.revision, 1);
     assert!(matches!(
-        bt.save_settings(client_id, "/srv/other", &BtDefaults::default(), None)
-            .await,
+        bt.save_settings(
+            client_id,
+            "/srv/other",
+            &BtDefaults::default(),
+            BtPolicy::default(),
+            None
+        )
+        .await,
         Err(BtRepositoryError::RevisionConflict)
     ));
     let updated = bt
-        .save_settings(client_id, "/srv/other", &BtDefaults::default(), Some(1))
+        .save_settings(
+            client_id,
+            "/srv/other",
+            &BtDefaults::default(),
+            BtPolicy::default(),
+            Some(1),
+        )
         .await
         .unwrap();
     assert_eq!(
@@ -61,8 +80,14 @@ async fn settings_are_revision_guarded_and_access_is_idempotent() {
         (2, "/srv/other")
     );
     assert!(matches!(
-        bt.save_settings(client_id, "/srv/bt", &BtDefaults::default(), Some(1))
-            .await,
+        bt.save_settings(
+            client_id,
+            "/srv/bt",
+            &BtDefaults::default(),
+            BtPolicy::default(),
+            Some(1)
+        )
+        .await,
         Err(BtRepositoryError::RevisionConflict)
     ));
 
@@ -108,12 +133,12 @@ async fn one_torrent_per_hash_is_shared_between_owners() {
     assert!(!bt.mark_removing(torrent.id).await.unwrap());
     assert!(bt.remove_owner(torrent.id, first).await.unwrap());
     assert!(!bt.remove_owner(torrent.id, first).await.unwrap());
-    assert!(bt.unowned_ids().await.unwrap().is_empty());
+    assert!(bt.unowned_ids(Utc::now()).await.unwrap().is_empty());
     assert!(bt.remove_owner(torrent.id, second).await.unwrap());
-    assert_eq!(bt.unowned_ids().await.unwrap(), vec![torrent.id]);
+    assert_eq!(bt.unowned_ids(Utc::now()).await.unwrap(), vec![torrent.id]);
     assert!(bt.mark_removing(torrent.id).await.unwrap());
     assert!(!bt.mark_removing(torrent.id).await.unwrap());
-    assert!(bt.unowned_ids().await.unwrap().is_empty());
+    assert!(bt.unowned_ids(Utc::now()).await.unwrap().is_empty());
 
     // Nobody can join a torrent that is being removed.
     assert_eq!(bt.add_owner(torrent.id, first).await.unwrap(), None);
@@ -176,6 +201,9 @@ async fn completion_records_files_once_and_gates_owned_file_access() {
     assert_eq!(completed.state, BtTorrentState::Completed);
     assert_eq!(completed.name, "Some Show S01");
 
+    // Files are reachable through the owner's drive links only.
+    assert!(bt.owned_file(owner, stored[0].id).await.unwrap().is_none());
+    bt.materialize(torrent.id).await.unwrap();
     assert!(bt.owned_file(owner, stored[0].id).await.unwrap().is_some());
     assert!(
         bt.owned_file(Uuid::new_v4(), stored[0].id)
@@ -188,6 +216,7 @@ async fn completion_records_files_once_and_gates_owned_file_access() {
 }
 
 #[tokio::test]
+#[allow(clippy::too_many_lines)] // Walks every quota source and the usage they feed.
 async fn quota_uses_override_then_defaults_and_counts_shared_torrents_fully() {
     let database = database().await;
     let bt = BtRepository::new(&database);
@@ -197,8 +226,9 @@ async fn quota_uses_override_then_defaults_and_counts_shared_torrents_fully() {
         max_active: Some(2),
         download_limit: Some(500),
         upload_limit: None,
+        traffic_quota_bytes: Some(10_000),
     };
-    bt.save_settings(client_id, "/srv/bt", &defaults, None)
+    bt.save_settings(client_id, "/srv/bt", &defaults, BtPolicy::default(), None)
         .await
         .unwrap();
     assert!(matches!(
@@ -209,6 +239,7 @@ async fn quota_uses_override_then_defaults_and_counts_shared_torrents_fully() {
                 quota_bytes: Some(-1),
                 ..defaults
             },
+            BtPolicy::default(),
             Some(1)
         )
         .await,
@@ -217,13 +248,33 @@ async fn quota_uses_override_then_defaults_and_counts_shared_torrents_fully() {
     let (first, second) = (Uuid::new_v4(), Uuid::new_v4());
     bt.set_access(first, true).await.unwrap();
     assert_eq!(bt.quota_for(first).await.unwrap().quota_bytes, Some(1_000));
-    assert!(bt.set_user_quota(first, Some(5_000), None).await.unwrap());
+    assert!(
+        bt.set_user_quota(
+            first,
+            BtAccessOverride {
+                quota_bytes: Some(5_000),
+                ..BtAccessOverride::default()
+            }
+        )
+        .await
+        .unwrap()
+    );
     let quota = bt.quota_for(first).await.unwrap();
     assert_eq!(
         (quota.quota_bytes, quota.max_active),
         (Some(5_000), Some(2))
     );
-    assert!(!bt.set_user_quota(second, Some(1), None).await.unwrap());
+    assert!(
+        !bt.set_user_quota(
+            second,
+            BtAccessOverride {
+                quota_bytes: Some(1),
+                ..BtAccessOverride::default()
+            }
+        )
+        .await
+        .unwrap()
+    );
 
     let torrent = bt
         .insert_with_owner(
@@ -354,7 +405,8 @@ async fn files_keep_ids_from_download_to_completion_and_positions_follow_them() 
     .unwrap();
     let during = bt.files(torrent.id).await.unwrap();
     assert_eq!(during.len(), 2);
-    // Files of a downloading torrent are reachable for streaming.
+    // Files of a downloading torrent are reachable for streaming once linked.
+    bt.materialize(torrent.id).await.unwrap();
     assert!(bt.owned_file(owner, during[0].id).await.unwrap().is_some());
 
     let position = bt
@@ -436,6 +488,162 @@ async fn management_migration_rolls_back_to_the_bt_space_schema() {
     assert!(
         schema
             .has_column("bt_torrents", "over_quota")
+            .await
+            .unwrap()
+    );
+}
+
+#[tokio::test]
+#[allow(clippy::too_many_lines)] // Follows one file from linking to being purged.
+async fn drive_edits_touch_links_only_and_files_purge_once_nobody_links_them() {
+    let database = database().await;
+    let bt = BtRepository::new(&database);
+    let (first, second) = (Uuid::new_v4(), Uuid::new_v4());
+    let torrent = bt
+        .insert_with_owner(&new_torrent(Uuid::new_v4()), first)
+        .await
+        .unwrap();
+    bt.add_owner(torrent.id, second).await.unwrap();
+    let files = [video("Show/e01.mkv", 60), video("Show/e02.mkv", 40)];
+    assert!(bt.mark_completed(torrent.id, 100, &files).await.unwrap());
+    bt.materialize(torrent.id).await.unwrap();
+    bt.materialize(torrent.id).await.unwrap();
+    let stored = bt.files(torrent.id).await.unwrap();
+
+    let entries = bt.drive_entries(first).await.unwrap();
+    assert_eq!(entries.len(), 3, "one folder and two links, created once");
+    let folder = entries
+        .iter()
+        .find(|entry| entry.node.kind == BtNodeKind::Folder)
+        .unwrap()
+        .node
+        .clone();
+    assert_eq!(folder.name, "Show");
+    let link = |file_id: Uuid| {
+        entries
+            .iter()
+            .find(|entry| entry.node.file_id == Some(file_id))
+            .unwrap()
+            .node
+            .clone()
+    };
+    let e01 = link(stored[0].id);
+    assert_eq!(e01.parent_id, Some(folder.id));
+
+    // Rename and move only change this user's rows.
+    let moved = bt
+        .update_node(first, e01.id, Some("Pilot.mkv"), Some(None))
+        .await
+        .unwrap();
+    assert_eq!((moved.name.as_str(), moved.parent_id), ("Pilot.mkv", None));
+    assert_eq!(
+        bt.link_name(first, stored[0].id).await.unwrap().as_deref(),
+        Some("Pilot.mkv")
+    );
+    assert_eq!(
+        bt.files(torrent.id).await.unwrap()[0].relative_path,
+        "Show/e01.mkv"
+    );
+    let other = bt.drive_entries(second).await.unwrap();
+    assert!(other.iter().all(|entry| entry.node.name != "Pilot.mkv"));
+
+    // Clashing names, moves into a folder's own subtree and foreign ids are refused.
+    let inner = bt
+        .create_folder(first, Some(folder.id), "Extras")
+        .await
+        .unwrap();
+    assert!(matches!(
+        bt.create_folder(first, Some(folder.id), "Extras").await,
+        Err(BtRepositoryError::NameTaken)
+    ));
+    assert!(matches!(
+        bt.update_node(first, folder.id, None, Some(Some(inner.id)))
+            .await,
+        Err(BtRepositoryError::InvalidInput)
+    ));
+    assert!(matches!(
+        bt.update_node(second, e01.id, Some("x"), None).await,
+        Err(BtRepositoryError::InvalidInput)
+    ));
+    assert!(matches!(
+        bt.update_node(first, e01.id, Some("a/b"), None).await,
+        Err(BtRepositoryError::InvalidInput)
+    ));
+
+    // The first user deletes the folder: their e02 link goes, the file stays for the second.
+    assert_eq!(bt.delete_nodes(first, &[folder.id]).await.unwrap(), 3);
+    bt.sweep_references().await.unwrap();
+    assert!(bt.owned_file(first, stored[1].id).await.unwrap().is_none());
+    assert!(bt.owned_file(second, stored[1].id).await.unwrap().is_some());
+    assert!(bt.owned_file(first, stored[0].id).await.unwrap().is_some());
+    let later = Utc::now() + chrono::Duration::seconds(1);
+    assert!(bt.purge_batches(later).await.unwrap().is_empty());
+    // A dropped link is not recreated when the files are linked again.
+    bt.materialize(torrent.id).await.unwrap();
+    assert!(bt.owned_file(first, stored[1].id).await.unwrap().is_none());
+
+    // Once the second user drops it too, the file waits for the cleanup.
+    let e02 = bt
+        .drive_entries(second)
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|entry| entry.node.file_id == Some(stored[1].id))
+        .unwrap();
+    assert_eq!(bt.delete_nodes(second, &[e02.node.id]).await.unwrap(), 1);
+    bt.sweep_references().await.unwrap();
+    let report = bt.cleanup_report().await.unwrap();
+    assert_eq!(report.files.len(), 1);
+    assert_eq!(report.files[0].file_id, stored[1].id);
+    let earlier = Utc::now() - chrono::Duration::days(1);
+    assert!(bt.purge_batches(earlier).await.unwrap().is_empty());
+    let batches = bt
+        .purge_batches(later + chrono::Duration::seconds(1))
+        .await
+        .unwrap();
+    assert_eq!(batches.len(), 1);
+    assert_eq!(batches[0].files[0].id, stored[1].id);
+    assert!(!bt.claim_purge(stored[0].id).await.unwrap(), "still linked");
+    assert!(bt.claim_purge(stored[1].id).await.unwrap());
+    assert!(!bt.claim_purge(stored[1].id).await.unwrap());
+    assert!(bt.cleanup_report().await.unwrap().files.is_empty());
+}
+
+#[tokio::test]
+async fn drive_migration_rolls_back_and_backfills_existing_owners() {
+    use sea_orm_migration::SchemaManager;
+    let database = database().await;
+    let bt = BtRepository::new(&database);
+    let owner = Uuid::new_v4();
+    let torrent = bt
+        .insert_with_owner(&new_torrent(Uuid::new_v4()), owner)
+        .await
+        .unwrap();
+    bt.mark_completed(torrent.id, 60, &[video("Show/e01.mkv", 60)])
+        .await
+        .unwrap();
+    // Torrents from before the drive get their links on the first backfill only.
+    assert!(bt.drive_entries(owner).await.unwrap().is_empty());
+    assert_eq!(bt.backfill_drives().await.unwrap(), 1);
+    assert_eq!(bt.backfill_drives().await.unwrap(), 0);
+    assert_eq!(bt.drive_entries(owner).await.unwrap().len(), 2);
+
+    Migrator::down(&database, Some(1)).await.unwrap();
+    let schema = SchemaManager::new(&database);
+    assert!(!schema.has_table("bt_drive_nodes").await.unwrap());
+    assert!(!schema.has_table("bt_file_drops").await.unwrap());
+    assert!(
+        !schema
+            .has_column("bt_torrents", "quota_paused")
+            .await
+            .unwrap()
+    );
+    assert!(!schema.has_column("bt_files", "purged_at").await.unwrap());
+    Migrator::up(&database, None).await.unwrap();
+    assert!(schema.has_table("bt_drive_nodes").await.unwrap());
+    assert!(
+        schema
+            .has_column("bt_settings", "cleanup_grace_days")
             .await
             .unwrap()
     );

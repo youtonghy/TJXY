@@ -1,5 +1,6 @@
 //! Administrator panel for the BT space: settings and defaults, overview, download tasks,
-//! files and orphaned folders, users and quotas, and traffic.
+//! files and orphaned folders, users and quotas, and traffic. The deferred cleanup has its own
+//! module.
 
 use std::{
     collections::HashMap,
@@ -15,12 +16,12 @@ use axum::{
     http::{HeaderMap, StatusCode},
     response::{IntoResponse, Response},
 };
-use chrono::{DateTime, NaiveDate, Utc};
+use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use tjxy_db::{
-    AuthenticatedPrincipal, BtDefaults, BtOwnerRecord, BtSettings, BtTorrentFilter,
-    BtTorrentRecord, BtTorrentState, BtUsage, BtUserSummary, DownloadClientRepository,
-    LibraryRepository,
+    AuthenticatedPrincipal, BtAccessOverride, BtDefaults, BtOwnerRecord, BtPolicy, BtSettings,
+    BtTorrentFilter, BtTorrentRecord, BtTorrentState, BtUsage, BtUserSummary,
+    DownloadClientRepository, LibraryRepository,
 };
 use tjxy_download_client::{InfoHash, TransferLimits};
 use uuid::Uuid;
@@ -28,7 +29,10 @@ use uuid::Uuid;
 use super::{
     BtFileView, TorrentDto, bt_error_response, client_save_path, file_dto, json_body, no_store,
     torrent_dto,
-    traffic::{MAX_REPORT_DAYS, TrafficReport},
+    traffic::{
+        DEFAULT_REPORT_DAYS, DailyTrafficDto, TrafficReport, daily_dto, month_start, report_days,
+        today,
+    },
 };
 use crate::{
     AppState,
@@ -44,7 +48,7 @@ const MAX_LIMIT_BYTES: i64 = 1_000_000_000_000;
 /// Entries examined when sizing one orphaned folder; larger folders report a lower bound.
 const MAX_ORPHAN_ENTRIES: usize = 100_000;
 const MAX_ORPHANS: usize = 1_000;
-const OVERVIEW_DAYS: u32 = 30;
+const OVERVIEW_DAYS: u32 = DEFAULT_REPORT_DAYS;
 
 pub(crate) struct BtOrphan {
     hash: String,
@@ -67,15 +71,25 @@ pub(crate) struct BtOverview {
     upload_rate: i64,
     disk: Option<(u64, u64)>,
     traffic: TrafficReport,
+    /// Bytes the cleanup will delete once their grace period ends.
+    pending_cleanup_bytes: i64,
 }
 
 #[derive(Clone, Copy)]
 pub(crate) struct BtUserDetail {
     user_id: Uuid,
     granted: bool,
-    quota_override: Option<i64>,
-    max_active_override: Option<i32>,
+    limits: BtAccessOverride,
     usage: BtUsage,
+    traffic_used: i64,
+}
+
+/// Per-user figures for the user list.
+pub(crate) struct BtUserList {
+    users: Vec<BtUserSummary>,
+    defaults: BtDefaults,
+    streamed: HashMap<Uuid, i64>,
+    month_traffic: HashMap<Uuid, i64>,
 }
 
 impl DownloadService {
@@ -88,6 +102,7 @@ impl DownloadService {
         client_id: Uuid,
         root_path: &str,
         defaults: &BtDefaults,
+        policy: BtPolicy,
         revision: Option<i64>,
     ) -> Result<BtSettings, DownloadServiceError> {
         let client = DownloadClientRepository::new(&self.database)
@@ -103,7 +118,7 @@ impl DownloadService {
         .map_err(|_| DownloadServiceError::BtRootOutsideMapping)?;
         Ok(self
             .bt()
-            .save_settings(client_id, &root, defaults, revision)
+            .save_settings(client_id, &root, defaults, policy, revision)
             .await?)
     }
 
@@ -169,17 +184,13 @@ impl DownloadService {
         Ok(())
     }
 
-    /// Removes one user's ownership; removing the last owner deletes the torrent's data.
+    /// Removes one user's ownership, like the user removing it themselves.
     pub(crate) async fn bt_admin_remove_owner(
         &self,
         torrent_id: Uuid,
         user_id: Uuid,
     ) -> Result<(), DownloadServiceError> {
-        if !self.bt().remove_owner(torrent_id, user_id).await? {
-            return Err(DownloadServiceError::NotFound);
-        }
-        self.reap_unowned(torrent_id).await;
-        Ok(())
+        self.release_owner(torrent_id, user_id).await
     }
 
     async fn live_torrent(
@@ -208,6 +219,11 @@ impl DownloadService {
             .set_paused(InfoHash::from_hex(&torrent.info_hash)?, paused)
             .await?;
         self.bt().set_paused(torrent.id, paused).await?;
+        if !paused && torrent.quota_paused {
+            // The administrator overrides the traffic pause; the monitor pauses the torrent
+            // again if its owners still have no traffic left.
+            self.bt().set_quota_paused(torrent.id, false).await?;
+        }
         self.live_torrent(torrent_id).await
     }
 
@@ -369,12 +385,11 @@ impl DownloadService {
             upload_rate,
             disk,
             traffic: self.bt_traffic(OVERVIEW_DAYS).await?,
+            pending_cleanup_bytes: self.bt_pending_cleanup_bytes().await?,
         })
     }
 
-    pub(crate) async fn bt_users(
-        &self,
-    ) -> Result<(Vec<BtUserSummary>, BtDefaults, HashMap<Uuid, i64>), DownloadServiceError> {
+    pub(crate) async fn bt_users(&self) -> Result<BtUserList, DownloadServiceError> {
         let repository = self.bt();
         let defaults = repository
             .settings()
@@ -388,7 +403,12 @@ impl DownloadService {
             .into_iter()
             .map(|user| (user.user_id, user.stream_bytes))
             .collect();
-        Ok((repository.user_summaries().await?, defaults, streamed))
+        Ok(BtUserList {
+            users: repository.user_summaries().await?,
+            defaults,
+            streamed,
+            month_traffic: repository.quota_traffic_since(month_start(today())).await?,
+        })
     }
 
     pub(crate) async fn bt_user(
@@ -400,9 +420,14 @@ impl DownloadService {
         Ok(BtUserDetail {
             user_id,
             granted: access.is_some(),
-            quota_override: access.and_then(|(quota, _)| quota),
-            max_active_override: access.and_then(|(_, active)| active),
+            limits: access.unwrap_or_default(),
             usage: repository.usage_for(user_id).await?,
+            traffic_used: repository
+                .quota_traffic_since(month_start(today()))
+                .await?
+                .get(&user_id)
+                .copied()
+                .unwrap_or(0),
         })
     }
 
@@ -412,15 +437,12 @@ impl DownloadService {
         &self,
         user_id: Uuid,
         enabled: bool,
-        quota_bytes: Option<i64>,
-        max_active: Option<i32>,
+        limits: BtAccessOverride,
     ) -> Result<BtUserDetail, DownloadServiceError> {
         let repository = self.bt();
         if enabled {
             repository.set_access(user_id, true).await?;
-            repository
-                .set_user_quota(user_id, quota_bytes, max_active)
-                .await?;
+            repository.set_user_quota(user_id, limits).await?;
         } else {
             repository.set_access(user_id, false).await?;
         }
@@ -520,6 +542,12 @@ struct SettingsRequest {
     default_download_limit: Option<i64>,
     #[serde(default)]
     default_upload_limit: Option<i64>,
+    #[serde(default)]
+    default_traffic_quota_bytes: Option<i64>,
+    #[serde(default)]
+    live_interval_seconds: Option<i32>,
+    #[serde(default)]
+    cleanup_grace_days: Option<i32>,
 }
 
 #[derive(Deserialize)]
@@ -536,6 +564,8 @@ struct UserRequest {
     quota_bytes: Option<i64>,
     #[serde(default)]
     max_active: Option<i32>,
+    #[serde(default)]
+    traffic_quota_bytes: Option<i64>,
 }
 
 #[derive(Deserialize)]
@@ -555,6 +585,9 @@ struct SettingsDto {
     default_max_active: Option<i32>,
     default_download_limit: Option<i64>,
     default_upload_limit: Option<i64>,
+    default_traffic_quota_bytes: Option<i64>,
+    live_interval_seconds: i32,
+    cleanup_grace_days: i32,
 }
 
 #[derive(Serialize)]
@@ -579,7 +612,6 @@ struct AdminTorrentDto {
     info_hash: String,
     client_id: Uuid,
     client_state: Option<String>,
-    upload_rate: i64,
     downloaded_bytes: i64,
     uploaded_bytes: i64,
     /// Uploaded divided by the torrent size; `None` until the size is known.
@@ -628,19 +660,12 @@ struct OrphanListDto {
 
 #[derive(Serialize)]
 #[serde(rename_all = "PascalCase")]
-struct DailyTrafficDto {
-    day: NaiveDate,
-    downloaded_bytes: i64,
-    uploaded_bytes: i64,
-    stream_bytes: i64,
-}
-
-#[derive(Serialize)]
-#[serde(rename_all = "PascalCase")]
 struct UserTrafficDto {
     user_id: Uuid,
     username: Option<String>,
     stream_bytes: i64,
+    downloaded_bytes: i64,
+    uploaded_bytes: i64,
 }
 
 #[derive(Serialize)]
@@ -666,6 +691,7 @@ struct OverviewDto {
     upload_rate: i64,
     disk: Option<DiskDto>,
     traffic: TrafficDto,
+    pending_cleanup_bytes: i64,
 }
 
 #[derive(Serialize)]
@@ -681,6 +707,10 @@ struct UserSummaryDto {
     /// Quota in force: administrators are unlimited.
     effective_quota_bytes: Option<i64>,
     effective_max_active: Option<i32>,
+    traffic_quota_override: Option<i64>,
+    effective_traffic_quota_bytes: Option<i64>,
+    /// Traffic counted against the quota this month.
+    traffic_used_bytes: i64,
     used_bytes: i64,
     active: i32,
     torrents: i32,
@@ -700,9 +730,11 @@ struct UserDetailDto {
     enabled: bool,
     quota_override: Option<i64>,
     max_active_override: Option<i32>,
+    traffic_quota_override: Option<i64>,
     used_bytes: i64,
     active: i32,
     torrents: i32,
+    traffic_used_bytes: i64,
 }
 
 fn settings_dto(settings: BtSettings) -> SettingsDto {
@@ -714,6 +746,9 @@ fn settings_dto(settings: BtSettings) -> SettingsDto {
         default_max_active: settings.defaults.max_active,
         default_download_limit: settings.defaults.download_limit,
         default_upload_limit: settings.defaults.upload_limit,
+        default_traffic_quota_bytes: settings.defaults.traffic_quota_bytes,
+        live_interval_seconds: settings.policy.live_interval_seconds,
+        cleanup_grace_days: settings.policy.cleanup_grace_days,
     }
 }
 
@@ -726,7 +761,6 @@ fn admin_torrent_dto(torrent: &BtTorrentRecord, owners: &[BtOwnerRecord]) -> Adm
         info_hash: torrent.info_hash.clone(),
         client_id: torrent.client_id,
         client_state: torrent.client_state.clone(),
-        upload_rate: torrent.upload_rate,
         downloaded_bytes: torrent.downloaded_bytes,
         uploaded_bytes: torrent.uploaded_bytes,
         ratio,
@@ -746,16 +780,7 @@ fn admin_torrent_dto(torrent: &BtTorrentRecord, owners: &[BtOwnerRecord]) -> Adm
 
 fn traffic_dto(report: TrafficReport) -> TrafficDto {
     TrafficDto {
-        days: report
-            .days
-            .into_iter()
-            .map(|day| DailyTrafficDto {
-                day: day.day,
-                downloaded_bytes: day.downloaded_bytes,
-                uploaded_bytes: day.uploaded_bytes,
-                stream_bytes: day.stream_bytes,
-            })
-            .collect(),
+        days: report.days.iter().map(daily_dto).collect(),
         users: report
             .users
             .into_iter()
@@ -763,6 +788,8 @@ fn traffic_dto(report: TrafficReport) -> TrafficDto {
                 user_id: user.user_id,
                 username: user.username,
                 stream_bytes: user.stream_bytes,
+                downloaded_bytes: user.downloaded_bytes,
+                uploaded_bytes: user.uploaded_bytes,
             })
             .collect(),
     }
@@ -772,15 +799,17 @@ fn user_detail_dto(detail: BtUserDetail) -> UserDetailDto {
     UserDetailDto {
         user_id: detail.user_id,
         enabled: detail.granted,
-        quota_override: detail.quota_override,
-        max_active_override: detail.max_active_override,
+        quota_override: detail.limits.quota_bytes,
+        max_active_override: detail.limits.max_active,
+        traffic_quota_override: detail.limits.traffic_quota_bytes,
         used_bytes: detail.usage.used_bytes,
         active: detail.usage.active,
         torrents: detail.usage.torrents,
+        traffic_used_bytes: detail.traffic_used,
     }
 }
 
-async fn admin_service(
+pub(super) async fn admin_service(
     state: &AppState,
     headers: &HeaderMap,
     query: Option<&str>,
@@ -823,18 +852,6 @@ fn parse_state(value: &str) -> Option<BtTorrentState> {
     .find(|state| state.as_str() == value)
 }
 
-fn report_days(query: Option<&str>) -> Result<u32, StatusCode> {
-    let mut parameters = auth::request_query(query).map_err(|()| StatusCode::BAD_REQUEST)?;
-    match parameters.remove("Days").as_deref() {
-        None | Some("") => Ok(OVERVIEW_DAYS),
-        Some(value) => value
-            .parse::<u32>()
-            .ok()
-            .filter(|days| (1..=MAX_REPORT_DAYS).contains(days))
-            .ok_or(StatusCode::BAD_REQUEST),
-    }
-}
-
 pub(crate) async fn admin_settings(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -867,6 +884,15 @@ pub(crate) async fn admin_save_settings(
         max_active: request.default_max_active,
         download_limit: request.default_download_limit,
         upload_limit: request.default_upload_limit,
+        traffic_quota_bytes: request.default_traffic_quota_bytes,
+    };
+    let policy = BtPolicy {
+        live_interval_seconds: request
+            .live_interval_seconds
+            .unwrap_or(BtPolicy::default().live_interval_seconds),
+        cleanup_grace_days: request
+            .cleanup_grace_days
+            .unwrap_or(BtPolicy::default().cleanup_grace_days),
     };
     no_store(
         match service
@@ -874,6 +900,7 @@ pub(crate) async fn admin_save_settings(
                 request.client_id,
                 &request.root_path,
                 &defaults,
+                policy,
                 request.revision,
             )
             .await
@@ -901,6 +928,7 @@ pub(crate) async fn admin_overview(
                 total_bytes,
             }),
             traffic: traffic_dto(overview.traffic),
+            pending_cleanup_bytes: overview.pending_cleanup_bytes,
         })
         .into_response(),
         Err(error) => bt_error_response(&error),
@@ -1107,7 +1135,12 @@ pub(crate) async fn admin_users(
 ) -> Response {
     let (service, _) = service_or_return!(admin_service(&state, &headers, query.as_deref()));
     no_store(match service.bt_users().await {
-        Ok((users, defaults, streamed)) => Json(UserListDto {
+        Ok(BtUserList {
+            users,
+            defaults,
+            streamed,
+            month_traffic,
+        }) => Json(UserListDto {
             items: users
                 .into_iter()
                 .map(|user| {
@@ -1119,6 +1152,11 @@ pub(crate) async fn admin_users(
                         effective_max_active: (!exempt)
                             .then(|| user.max_active_override.or(defaults.max_active))
                             .flatten(),
+                        effective_traffic_quota_bytes: (!exempt)
+                            .then(|| user.traffic_quota_override.or(defaults.traffic_quota_bytes))
+                            .flatten(),
+                        traffic_quota_override: user.traffic_quota_override,
+                        traffic_used_bytes: month_traffic.get(&user.user_id).copied().unwrap_or(0),
                         stream_bytes_30_days: streamed.get(&user.user_id).copied().unwrap_or(0),
                         user_id: user.user_id,
                         username: user.username,
@@ -1169,8 +1207,11 @@ pub(crate) async fn admin_save_user(
             .bt_save_user(
                 user_id,
                 request.enabled,
-                request.quota_bytes,
-                request.max_active,
+                BtAccessOverride {
+                    quota_bytes: request.quota_bytes,
+                    max_active: request.max_active,
+                    traffic_quota_bytes: request.traffic_quota_bytes,
+                },
             )
             .await
         {

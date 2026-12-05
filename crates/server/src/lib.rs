@@ -504,6 +504,23 @@ impl AppState {
         }
     }
 
+    /// Publishes one live BT progress snapshot read from the downloader, like the background
+    /// loop does every few seconds while someone listens.
+    ///
+    /// # Errors
+    ///
+    /// Returns a description when the snapshot cannot be read.
+    #[doc(hidden)]
+    pub async fn publish_bt_live_once(&self) -> Result<(), String> {
+        match self.downloads.as_ref() {
+            Some(service) => service
+                .publish_live(true)
+                .await
+                .map_err(|error| error.to_string()),
+            None => Ok(()),
+        }
+    }
+
     #[must_use]
     pub fn with_user_data(mut self, user_data: Arc<UserDataService>) -> Self {
         self.user_data = Some(user_data);
@@ -912,6 +929,7 @@ pub fn build_router(state: AppState) -> Router {
         .merge(admin_task_routes())
         .merge(admin_filesystem_routes())
         .merge(admin_download_routes())
+        .merge(bt_routes())
         .merge(admin_storage_routes())
         .merge(admin_source_routes())
         .route("/Admin/Imports/Emby", post(import_admin::create_emby))
@@ -1316,6 +1334,12 @@ fn admin_download_routes() -> Router<AppState> {
             get(downloads::bt::admin_settings).put(downloads::bt::admin_save_settings),
         )
         .route("/Admin/Bt/Overview", get(downloads::bt::admin_overview))
+        .route("/Admin/Bt/Events", get(downloads::bt::admin_events))
+        .route("/Admin/Bt/Cleanup", get(downloads::bt::admin_cleanup))
+        .route(
+            "/Admin/Bt/Cleanup/Run",
+            post(downloads::bt::admin_run_cleanup),
+        )
         .route("/Admin/Bt/Torrents", get(downloads::bt::admin_list))
         .route(
             "/Admin/Bt/Torrents/{id}",
@@ -1356,8 +1380,26 @@ fn admin_download_routes() -> Router<AppState> {
             "/Admin/Bt/Access/{user_id}",
             get(downloads::bt::admin_access).put(downloads::bt::admin_set_access),
         )
+}
+
+/// Routes of the per-user BT cloud drive.
+fn bt_routes() -> Router<AppState> {
+    Router::new()
         .route("/Bt/Status", get(downloads::bt::status))
         .route("/Bt/Quota", get(downloads::bt::quota))
+        .route("/Bt/Events", get(downloads::bt::events))
+        .route("/Bt/Traffic", get(downloads::bt::user_traffic))
+        .route("/Bt/Space", get(downloads::bt::space))
+        .route("/Bt/Drive/Nodes", get(downloads::bt::drive_nodes))
+        .route(
+            "/Bt/Drive/Nodes/{id}",
+            axum::routing::patch(downloads::bt::update_node).delete(downloads::bt::delete_node),
+        )
+        .route(
+            "/Bt/Drive/Folders",
+            get(downloads::bt::drive_folders).post(downloads::bt::create_folder),
+        )
+        .route("/Bt/Drive/Delete", post(downloads::bt::delete_nodes))
         .route(
             "/Bt/Torrents",
             get(downloads::bt::list)
@@ -1369,6 +1411,15 @@ fn admin_download_routes() -> Router<AppState> {
             axum::routing::delete(downloads::bt::remove),
         )
         .route("/Bt/Torrents/{id}/Files", get(downloads::bt::files))
+        .route("/Bt/Torrents/{id}/Retry", post(downloads::bt::retry))
+        .route(
+            "/Bt/Files/{id}/DownloadTicket",
+            post(downloads::bt::issue_download_ticket),
+        )
+        .route(
+            "/Bt/Files/{id}/Download",
+            get(downloads::bt::download_get).head(downloads::bt::download_head),
+        )
         .route(
             "/Bt/Files/{id}/PlaybackTicket",
             post(downloads::bt::issue_ticket),

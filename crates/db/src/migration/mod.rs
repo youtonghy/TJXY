@@ -90,6 +90,7 @@ mod m20261203_000089_download_clients;
 mod m20261203_000090_bt_space;
 mod m20261204_000091_bt_management;
 mod m20261204_000092_client_release_repository;
+mod m20261205_000093_bt_cloud_drive;
 
 use std::collections::HashSet;
 
@@ -226,6 +227,11 @@ const REQUIRED_COLUMNS: &[(&str, &str)] = &[
     ("bt_access", "quota_bytes"),
     ("bt_torrents", "uploaded_bytes"),
     ("bt_torrents", "over_quota"),
+    ("bt_settings", "cleanup_grace_days"),
+    ("bt_access", "traffic_quota_bytes"),
+    ("bt_torrents", "quota_paused"),
+    ("bt_torrents", "detached"),
+    ("bt_files", "purged_at"),
 ];
 
 async fn validate_current_schema(
@@ -267,6 +273,8 @@ async fn validate_current_schema(
         "bt_playback_tickets",
         "bt_traffic_daily",
         "bt_playback_positions",
+        "bt_drive_nodes",
+        "bt_file_drops",
     ] {
         if !manager.has_table(table).await? {
             missing.push(format!("table {table}"));
@@ -397,6 +405,7 @@ impl MigratorTrait for Migrator {
             Box::new(m20261203_000090_bt_space::Migration),
             Box::new(m20261204_000091_bt_management::Migration),
             Box::new(m20261204_000092_client_release_repository::Migration),
+            Box::new(m20261205_000093_bt_cloud_drive::Migration),
         ]
     }
 }

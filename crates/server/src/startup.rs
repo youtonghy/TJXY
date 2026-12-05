@@ -947,6 +947,7 @@ pub async fn initialize(mut options: StartupOptions) -> Result<AppState, Initial
         .filter(|downloads| downloads.encryption_available())
     {
         crate::downloads::spawn_download_monitor(Arc::clone(downloads));
+        crate::downloads::bt::spawn_live_loop(Arc::clone(downloads));
     }
     if let Some(client_releases) = state.client_releases.as_ref() {
         crate::client_release_sync::spawn_scheduler(

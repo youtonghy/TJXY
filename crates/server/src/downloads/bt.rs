@@ -1,16 +1,20 @@
 //! Per-user BT download space, separate from the media libraries.
 //!
-//! Each torrent is downloaded once into `<root>/<info-hash>` and shared by every user who
-//! submitted it; ownership lives only in the database. When the last owner removes a torrent it
-//! is removed from the download client together with its data. Files are read straight from the
-//! shared folder without following symbolic links, so per-user visibility never depends on the
-//! filesystem layout.
+//! Each torrent is downloaded once, always in full, into `<root>/<info-hash>` and shared by every
+//! user who submitted it; ownership lives only in the database. Every owner sees the files in
+//! their own drive, which they organise freely without anything moving on disk. Files no user
+//! links to any more, and completed torrents nobody owns any more, are deleted after a grace
+//! period by the cleanup. Files are read straight from the shared folder without following
+//! symbolic links, so per-user visibility never depends on the filesystem layout.
 //!
-//! Submodules hold the administrator panel (`admin`), quotas (`quota`), streaming including
-//! playback while downloading (`stream`), and traffic statistics (`traffic`).
+//! Submodules hold the administrator panel (`admin`), the deferred cleanup (`cleanup`), the
+//! drive (`drive`), live progress (`events`), storage and traffic quotas (`quota`), streaming
+//! and downloads including playback while downloading (`stream`), and traffic statistics
+//! (`traffic`).
 
 use std::{
     collections::HashMap,
+    fmt::Write as _,
     path::Path,
     sync::Arc,
     time::{Duration, Instant},
@@ -55,6 +59,9 @@ macro_rules! service_or_return {
 }
 
 mod admin;
+mod cleanup;
+mod drive;
+mod events;
 mod quota;
 mod stream;
 mod traffic;
@@ -65,7 +72,14 @@ pub(crate) use admin::{
     admin_save_settings, admin_save_user, admin_set_access, admin_settings, admin_traffic,
     admin_user, admin_users,
 };
-pub(crate) use stream::{stream_get, stream_head};
+pub(crate) use cleanup::{admin_cleanup, admin_run_cleanup};
+pub(crate) use drive::{
+    create_folder, delete_node, delete_nodes, drive_folders, drive_nodes, issue_download_ticket,
+    space, update_node,
+};
+pub(crate) use events::{admin_events, events, spawn_live_loop};
+pub(crate) use stream::{download_get, download_head, stream_get, stream_head};
+pub(crate) use traffic::user_traffic;
 
 const TORRENT_LIST_LIMIT: u64 = 200;
 /// Files beyond this many in one torrent are not listed.
@@ -105,12 +119,26 @@ const AUDIO_EXTENSIONS: &[(&str, &str)] = &[
 type CachedContent = (Instant, Option<Arc<TorrentContent>>);
 
 /// Short-lived BT state that is not worth persisting.
-#[derive(Default)]
 pub(crate) struct BtRuntime {
     /// Recently read piece maps by torrent id.
     content: tokio::sync::Mutex<HashMap<Uuid, CachedContent>>,
     /// UTC day the traffic table was last pruned.
     pruned_on: std::sync::Mutex<Option<NaiveDate>>,
+    /// Latest live progress for open event streams.
+    live: tokio::sync::watch::Sender<Arc<events::LiveSnapshot>>,
+    /// When the drive backfill and file cleanup last ran.
+    maintained_at: std::sync::Mutex<Option<Instant>>,
+}
+
+impl Default for BtRuntime {
+    fn default() -> Self {
+        Self {
+            content: tokio::sync::Mutex::default(),
+            pruned_on: std::sync::Mutex::default(),
+            live: tokio::sync::watch::Sender::new(Arc::default()),
+            maintained_at: std::sync::Mutex::default(),
+        }
+    }
 }
 
 pub(crate) struct AddedBtTorrent {
@@ -197,9 +225,14 @@ impl DownloadService {
                 self.check_quota(
                     principal,
                     (existing.total_size > 0).then_some(existing.total_size),
-                    existing.state == BtTorrentState::Downloading && !existing.paused,
+                    existing.detached
+                        || (existing.state == BtTorrentState::Downloading && !existing.paused),
                 )
                 .await?;
+            }
+            if existing.detached && existing.state == BtTorrentState::Completed {
+                // Some of its files were deleted from disk; download them again.
+                self.reattach(&existing, &torrent).await?;
             }
             if let Some(added) = self.share_existing(&hash, user_id).await? {
                 return Ok(added);
@@ -293,24 +326,123 @@ impl DownloadService {
         if repository.add_owner(existing.id, user_id).await?.is_none() {
             return Err(DownloadServiceError::BtTorrentRemoving);
         }
+        self.link_files(existing.id).await;
         Ok(Some(AddedBtTorrent {
             torrent: existing,
             duplicate: true,
         }))
     }
 
-    /// Removes the torrent from this user's space; the last owner's removal deletes the data.
+    /// Links a torrent's files into its owners' drives; failures are logged and retried by the
+    /// periodic backfill.
+    async fn link_files(&self, torrent_id: Uuid) {
+        if let Err(error) = self.bt().materialize(torrent_id).await {
+            tracing::warn!(torrent_id = %torrent_id, error = %error, "BT drive entries not created");
+        }
+    }
+
+    /// Adds a detached torrent back to its client so files deleted from disk download again.
+    async fn reattach(
+        &self,
+        existing: &BtTorrentRecord,
+        torrent: &IdentifiedTorrent,
+    ) -> Result<(), DownloadServiceError> {
+        let record = DownloadClientRepository::new(&self.database)
+            .get(existing.client_id)
+            .await?
+            .ok_or(DownloadServiceError::BtNotConfigured)?;
+        if !record.draft().enabled {
+            return Err(DownloadServiceError::ClientDisabled);
+        }
+        let folder = Path::new(&existing.root_path).join(&existing.info_hash);
+        let save_path = client_save_path(record.draft(), &folder)?;
+        self.session(&record)
+            .await?
+            .add(torrent, &save_path)
+            .await?;
+        self.bt().restart(existing.id).await?;
+        tracing::info!(torrent_id = %existing.id, "BT torrent added back to its client");
+        Ok(())
+    }
+
+    /// Removes the torrent and its drive entries from this user's space. Nothing on disk
+    /// changes now: a completed torrent nobody owns any more is deleted after the grace period,
+    /// an unfinished one at once.
     pub(crate) async fn bt_remove(
         &self,
         principal: &AuthenticatedPrincipal,
         torrent_id: Uuid,
     ) -> Result<(), DownloadServiceError> {
         let user_id = principal.user().id().as_uuid();
+        self.release_owner(torrent_id, user_id).await
+    }
+
+    async fn release_owner(
+        &self,
+        torrent_id: Uuid,
+        user_id: Uuid,
+    ) -> Result<(), DownloadServiceError> {
         if !self.bt().remove_owner(torrent_id, user_id).await? {
             return Err(DownloadServiceError::NotFound);
         }
-        self.reap_unowned(torrent_id).await;
+        if self
+            .bt()
+            .get(torrent_id)
+            .await?
+            .is_some_and(|torrent| torrent.state != BtTorrentState::Completed)
+        {
+            self.reap_unowned(torrent_id).await;
+        }
         Ok(())
+    }
+
+    /// Downloads a failed or missing torrent again. A failed one is still in its client and is
+    /// checked again; a missing one is added back by its info-hash.
+    pub(crate) async fn bt_retry(
+        &self,
+        principal: &AuthenticatedPrincipal,
+        torrent_id: Uuid,
+    ) -> Result<BtTorrentRecord, DownloadServiceError> {
+        let user_id = self.require_access(principal).await?;
+        let repository = self.bt();
+        let torrent = repository
+            .owned(user_id, torrent_id)
+            .await?
+            .ok_or(DownloadServiceError::NotFound)?;
+        match torrent.state {
+            BtTorrentState::Failed => {}
+            BtTorrentState::Missing => {
+                self.check_quota(principal, None, true).await?;
+                let magnet = format!(
+                    "magnet:?xt=urn:btih:{}&dn={}",
+                    torrent.info_hash,
+                    percent_encode(&torrent.name)
+                );
+                let identified = IdentifiedTorrent::identify(TorrentSource::Magnet(magnet))?;
+                let record = DownloadClientRepository::new(&self.database)
+                    .get(torrent.client_id)
+                    .await?
+                    .ok_or(DownloadServiceError::BtNotConfigured)?;
+                if !record.draft().enabled {
+                    return Err(DownloadServiceError::ClientDisabled);
+                }
+                let folder = Path::new(&torrent.root_path).join(&torrent.info_hash);
+                let save_path = client_save_path(record.draft(), &folder)?;
+                self.session(&record)
+                    .await?
+                    .add(&identified, &save_path)
+                    .await?;
+            }
+            _ => return Err(DownloadServiceError::BtNotRetryable),
+        }
+        if !repository.restart(torrent.id).await? {
+            return Err(DownloadServiceError::BtNotRetryable);
+        }
+        tracing::info!(torrent_id = %torrent.id, "BT download retried");
+        repository
+            .get(torrent.id)
+            .await?
+            .ok_or(DownloadServiceError::NotFound)
     }
 
     pub(crate) async fn bt_files(
@@ -325,7 +457,13 @@ impl DownloadService {
             .owned(user_id, torrent_id)
             .await?
             .ok_or(DownloadServiceError::NotFound)?;
-        let files = self.file_views(&torrent).await?;
+        let linked = repository.linked_file_ids(user_id, torrent.id).await?;
+        let files = self
+            .file_views(&torrent)
+            .await?
+            .into_iter()
+            .filter(|view| linked.contains(&view.record.id))
+            .collect();
         let positions = repository
             .positions(user_id, torrent.id)
             .await?
@@ -343,6 +481,7 @@ impl DownloadService {
     ) -> Result<Vec<BtFileView>, DownloadServiceError> {
         let repository = self.bt();
         let mut files = repository.files(torrent.id).await?;
+        files.retain(|file| file.purged_at.is_none());
         if torrent.state != BtTorrentState::Downloading {
             return Ok(files
                 .into_iter()
@@ -360,6 +499,7 @@ impl DownloadService {
             repository
                 .sync_files(torrent.id, &client_files(content))
                 .await?;
+            self.link_files(torrent.id).await;
             files = repository.files(torrent.id).await?;
         }
         let progress = content
@@ -555,7 +695,13 @@ impl DownloadService {
     /// transfer totals of downloading and seeding torrents.
     pub(super) async fn poll_bt_once(&self) -> Result<(), DownloadServiceError> {
         let repository = self.bt();
-        for id in repository.unowned_ids().await? {
+        repository.sweep_references().await?;
+        let grace_days = repository.settings().await?.map_or_else(
+            || tjxy_db::BtPolicy::default().cleanup_grace_days,
+            |settings| settings.policy.cleanup_grace_days,
+        );
+        let released_before = Utc::now() - chrono::Duration::days(i64::from(grace_days));
+        for id in repository.unowned_ids(released_before).await? {
             repository.mark_removing(id).await?;
         }
         for torrent in repository.in_state(BtTorrentState::Removing).await? {
@@ -572,6 +718,7 @@ impl DownloadService {
         }
         let clients = DownloadClientRepository::new(&self.database);
         let (mut downloaded, mut uploaded) = (0_i64, 0_i64);
+        let mut transfers = Vec::new();
         for (client_id, torrents) in by_client {
             let record = match clients.get(client_id).await? {
                 Some(record) if record.draft().enabled => record,
@@ -603,6 +750,7 @@ impl DownloadService {
                         Ok(Some((down, up))) => {
                             downloaded = downloaded.saturating_add(down);
                             uploaded = uploaded.saturating_add(up);
+                            transfers.push((torrent.id, down, up));
                         }
                         Ok(None) => {}
                         Err(error) => {
@@ -618,7 +766,15 @@ impl DownloadService {
             }
         }
         self.record_site_traffic(downloaded, uploaded).await;
+        self.attribute_traffic(&transfers).await;
+        if let Err(error) = self.enforce_traffic_quotas().await {
+            tracing::warn!(error = %error, "BT traffic quotas not enforced");
+        }
         self.prune_traffic_daily().await;
+        self.maintain_if_due().await;
+        if let Err(error) = self.publish_live(false).await {
+            tracing::debug!(error = %error, "BT live progress not published");
+        }
         Ok(())
     }
 
@@ -645,6 +801,10 @@ impl DownloadService {
     async fn remove_from_client(&self, torrent: &BtTorrentRecord) {
         let repository = self.bt();
         let outcome = async {
+            if torrent.detached {
+                // The client no longer knows this torrent, so TJXY deletes the folder itself.
+                return cleanup::delete_torrent_folder(torrent).await;
+            }
             let record = DownloadClientRepository::new(&self.database)
                 .get(torrent.client_id)
                 .await?
@@ -687,7 +847,10 @@ impl DownloadService {
     ) -> Result<(), DownloadServiceError> {
         let repository = self.bt();
         let Some(status) = status else {
-            if Utc::now() - torrent.created_at > MISSING_GRACE {
+            let since = torrent.retried_at.map_or(torrent.created_at, |retried| {
+                retried.max(torrent.created_at)
+            });
+            if Utc::now() - since > MISSING_GRACE {
                 repository
                     .mark_terminal(
                         torrent.id,
@@ -726,6 +889,7 @@ impl DownloadService {
                 repository
                     .sync_files(torrent.id, &client_files(&content))
                     .await?;
+                self.link_files(torrent.id).await;
             }
         }
         Ok(())
@@ -742,6 +906,7 @@ impl DownloadService {
                 let total = files.iter().map(|file| file.size).sum();
                 if repository.mark_completed(torrent.id, total, &files).await? {
                     tracing::info!(torrent_id = %torrent.id, files = files.len(), "BT download completed");
+                    self.link_files(torrent.id).await;
                 }
             }
             None => {
@@ -891,6 +1056,20 @@ fn content_type(path: &str) -> &'static str {
         .map_or("application/octet-stream", |(_, mime)| mime)
 }
 
+/// Percent-encodes everything but URL-unreserved characters; valid both in a query value and
+/// in an RFC 5987 `filename*`.
+fn percent_encode(value: &str) -> String {
+    let mut encoded = String::with_capacity(value.len());
+    for byte in value.bytes() {
+        if byte.is_ascii_alphanumeric() || b"-._~".contains(&byte) {
+            encoded.push(char::from(byte));
+        } else {
+            let _ = write!(encoded, "%{byte:02X}");
+        }
+    }
+    encoded
+}
+
 fn new_ticket_secret() -> String {
     const HEX_DIGITS: &[u8; 16] = b"0123456789abcdef";
     let mut bytes = [0_u8; 32];
@@ -929,6 +1108,8 @@ struct StatusDto {
     configured: bool,
 }
 
+// Mirrors the torrent's independent flags for the API.
+#[allow(clippy::struct_excessive_bools)]
 #[derive(Serialize)]
 #[serde(rename_all = "PascalCase")]
 struct TorrentDto {
@@ -938,9 +1119,16 @@ struct TorrentDto {
     problem: Option<String>,
     progress: f64,
     download_rate: i64,
+    upload_rate: i64,
+    /// Bytes present, from the progress and the size.
+    completed_bytes: i64,
     total_size: i64,
     paused: bool,
+    /// Paused because every owner used up their monthly traffic.
+    quota_paused: bool,
     over_quota: bool,
+    /// No longer seeding because files nobody links to were deleted.
+    detached: bool,
     created_at: DateTime<Utc>,
     completed_at: Option<DateTime<Utc>>,
 }
@@ -1005,16 +1193,23 @@ struct ErrorDto {
 }
 
 fn torrent_dto(torrent: &BtTorrentRecord) -> TorrentDto {
+    let progress = f64::from(torrent.progress_basis_points) / 10_000.0;
+    #[allow(clippy::cast_precision_loss, clippy::cast_possible_truncation)]
+    let completed_bytes = (torrent.total_size.max(0) as f64 * progress) as i64;
     TorrentDto {
         id: torrent.id,
         name: torrent.name.clone(),
         state: torrent.state.as_str(),
         problem: torrent.problem.clone(),
-        progress: f64::from(torrent.progress_basis_points) / 10_000.0,
+        progress,
         download_rate: torrent.download_rate,
+        upload_rate: torrent.upload_rate,
+        completed_bytes,
         total_size: torrent.total_size,
         paused: torrent.paused,
+        quota_paused: torrent.quota_paused,
         over_quota: torrent.over_quota,
+        detached: torrent.detached,
         created_at: torrent.created_at,
         completed_at: torrent.completed_at,
     }
@@ -1143,6 +1338,19 @@ pub(crate) async fn remove(
     })
 }
 
+pub(crate) async fn retry(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    RawQuery(query): RawQuery,
+    AxumPath(id): AxumPath<Uuid>,
+) -> Response {
+    let (service, principal) = service_or_return!(user_service(&state, &headers, query.as_deref()));
+    no_store(match service.bt_retry(&principal, id).await {
+        Ok(torrent) => Json(torrent_dto(&torrent)).into_response(),
+        Err(error) => bt_error_response(&error),
+    })
+}
+
 pub(crate) async fn files(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -1246,6 +1454,12 @@ fn bt_error_response(error: &DownloadServiceError) -> Response {
         DownloadServiceError::BtInLibrary => (StatusCode::CONFLICT, "InLibrary"),
         DownloadServiceError::BtQuotaExceeded => (StatusCode::CONFLICT, "QuotaExceeded"),
         DownloadServiceError::BtTooManyActive => (StatusCode::CONFLICT, "TooManyActive"),
+        DownloadServiceError::BtTrafficExceeded => (StatusCode::CONFLICT, "TrafficExceeded"),
+        DownloadServiceError::BtNotRetryable => (StatusCode::CONFLICT, "NotRetryable"),
+        DownloadServiceError::BtNotComplete => (StatusCode::CONFLICT, "NotComplete"),
+        DownloadServiceError::BtRepository(BtRepositoryError::NameTaken) => {
+            (StatusCode::CONFLICT, "NameTaken")
+        }
         DownloadServiceError::BtNotOrphan => (StatusCode::CONFLICT, "NotOrphan"),
         DownloadServiceError::AlreadyInOtherFolder => (StatusCode::CONFLICT, "InOtherFolder"),
         DownloadServiceError::ClientDisabled => (StatusCode::CONFLICT, "ClientDisabled"),
@@ -1313,6 +1527,13 @@ mod tests {
         assert_eq!(media_kind("noextension"), BtMediaKind::Other);
         assert_eq!(content_type("a.mp4"), "video/mp4");
         assert_eq!(content_type("a.bin"), "application/octet-stream");
+    }
+
+    #[test]
+    fn names_are_percent_encoded_for_urls_and_headers() {
+        assert_eq!(percent_encode("Show S01"), "Show%20S01");
+        assert_eq!(percent_encode("剧集&a+b"), "%E5%89%A7%E9%9B%86%26a%2Bb");
+        assert_eq!(percent_encode("a\"b;c"), "a%22b%3Bc");
     }
 
     #[test]

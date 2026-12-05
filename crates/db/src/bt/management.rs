@@ -1,5 +1,5 @@
-//! Administration data for the BT space: quotas, speed limits, pause state, transfer totals,
-//! daily traffic, user summaries, and per-user playback positions.
+//! Administration data for the BT space: storage and traffic quotas, speed limits, pause state,
+//! transfer totals, daily traffic, user summaries, and per-user playback positions.
 
 use std::collections::{HashMap, HashSet};
 
@@ -11,9 +11,9 @@ use sea_orm::{
 use uuid::Uuid;
 
 use super::{
-    ACCESS, BtRepository, BtRepositoryError, BtTorrentRecord, BtTorrentState, NewBtFile, OWNERS,
-    POSITIONS, TORRENTS, TRAFFIC, finish, is_unique_violation, owned_ids, torrent_select,
-    validate_files, write_files,
+    ACCESS, BtNodeKind, BtRepository, BtRepositoryError, BtTorrentRecord, BtTorrentState, FILES,
+    NODES, NewBtFile, OWNERS, POSITIONS, TORRENTS, TRAFFIC, finish, is_unique_violation, owned_ids,
+    torrent_select, validate_files, write_files,
 };
 
 const DAY_FORMAT: &str = "%Y-%m-%d";
@@ -21,6 +21,8 @@ const DAY_FORMAT: &str = "%Y-%m-%d";
 const MAX_LIMIT_BYTES: i64 = 1_000_000_000_000;
 const MAX_QUOTA_BYTES: i64 = 1_000_000_000_000_000_000;
 const MAX_ACTIVE: i32 = 10_000;
+const LIVE_INTERVAL_SECONDS: std::ops::RangeInclusive<i32> = 1..=5;
+const MAX_GRACE_DAYS: i32 = 365;
 const MAX_FILTERED: usize = 500;
 const SEARCH_MAX_CHARS: usize = 200;
 
@@ -34,13 +36,48 @@ pub struct BtDefaults {
     /// Speed limits for new torrents in bytes per second; `None` is unlimited.
     pub download_limit: Option<i64>,
     pub upload_limit: Option<i64>,
+    /// Traffic per user and calendar month (UTC) in bytes: downloads attributed to the user
+    /// plus what they streamed or downloaded from the drive; `None` is unlimited.
+    pub traffic_quota_bytes: Option<i64>,
 }
 
 impl BtDefaults {
     pub(super) fn validate(&self) -> Result<(), BtRepositoryError> {
         validate_quota(self.quota_bytes, self.max_active)?;
+        validate_quota(self.traffic_quota_bytes, None)?;
         validate_limit_value(self.download_limit)?;
         validate_limit_value(self.upload_limit)
+    }
+}
+
+/// How the BT space runs.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct BtPolicy {
+    /// How often live progress is read from the downloader while someone watches, 1 to 5.
+    pub live_interval_seconds: i32,
+    /// Days a file nobody links to any more stays on disk before it is deleted; 0 deletes it
+    /// at the next cleanup.
+    pub cleanup_grace_days: i32,
+}
+
+impl Default for BtPolicy {
+    fn default() -> Self {
+        Self {
+            live_interval_seconds: 2,
+            cleanup_grace_days: 7,
+        }
+    }
+}
+
+impl BtPolicy {
+    pub(super) fn validate(self) -> Result<(), BtRepositoryError> {
+        if LIVE_INTERVAL_SECONDS.contains(&self.live_interval_seconds)
+            && (0..=MAX_GRACE_DAYS).contains(&self.cleanup_grace_days)
+        {
+            Ok(())
+        } else {
+            Err(BtRepositoryError::InvalidInput)
+        }
     }
 }
 
@@ -49,9 +86,20 @@ impl BtDefaults {
 pub struct BtQuota {
     pub quota_bytes: Option<i64>,
     pub max_active: Option<i32>,
+    pub traffic_quota_bytes: Option<i64>,
 }
 
-/// What a user currently holds. Shared torrents count fully for every owner.
+/// A granted user's own limits; `None` fields fall back to the defaults.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct BtAccessOverride {
+    pub quota_bytes: Option<i64>,
+    pub max_active: Option<i32>,
+    pub traffic_quota_bytes: Option<i64>,
+}
+
+/// What a user currently holds: the size of every file their drive links to, plus the declared
+/// size of owned torrents whose file list is not known yet. A shared file counts for every user
+/// who links to it.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct BtUsage {
     pub used_bytes: i64,
@@ -99,6 +147,7 @@ pub struct BtUserSummary {
     pub granted: bool,
     pub quota_override: Option<i64>,
     pub max_active_override: Option<i32>,
+    pub traffic_quota_override: Option<i64>,
     pub usage: BtUsage,
 }
 
@@ -128,6 +177,81 @@ impl BtRepository<'_> {
     /// Returns database errors.
     pub async fn set_paused(&self, id: Uuid, paused: bool) -> Result<bool, BtRepositoryError> {
         self.update_live(id, "paused", paused.into()).await
+    }
+
+    /// Records a pause or resume because of the owners' traffic quota.
+    ///
+    /// # Errors
+    ///
+    /// Returns database errors.
+    pub async fn set_quota_paused(
+        &self,
+        id: Uuid,
+        paused: bool,
+    ) -> Result<bool, BtRepositoryError> {
+        self.update_live(id, "quota_paused", paused.into()).await
+    }
+
+    /// Records that a completed torrent was removed from its client with its files kept.
+    ///
+    /// # Errors
+    ///
+    /// Returns database errors.
+    pub async fn set_detached(&self, id: Uuid) -> Result<bool, BtRepositoryError> {
+        self.update_live(id, "detached", true.into()).await
+    }
+
+    /// Puts a failed or missing torrent, or a detached completed one, back to downloading.
+    /// Returns `false` when it is in another state.
+    ///
+    /// # Errors
+    ///
+    /// Returns database errors.
+    pub async fn restart(&self, id: Uuid) -> Result<bool, BtRepositoryError> {
+        let now = Utc::now();
+        let update = Query::update()
+            .table(Alias::new(TORRENTS))
+            .value(Alias::new("state"), BtTorrentState::Downloading.as_str())
+            .value(Alias::new("problem"), Option::<String>::None)
+            .value(Alias::new("completed_at"), Option::<DateTime<Utc>>::None)
+            .value(Alias::new("detached"), false)
+            .value(Alias::new("retried_at"), now)
+            .value(Alias::new("updated_at"), now)
+            .and_where(Expr::col(Alias::new("id")).eq(id))
+            .cond_where(
+                sea_orm::sea_query::Cond::any()
+                    .add(Expr::col(Alias::new("state")).is_in([
+                        BtTorrentState::Failed.as_str(),
+                        BtTorrentState::Missing.as_str(),
+                    ]))
+                    .add(
+                        sea_orm::sea_query::Cond::all()
+                            .add(
+                                Expr::col(Alias::new("state"))
+                                    .eq(BtTorrentState::Completed.as_str()),
+                            )
+                            .add(Expr::col(Alias::new("detached")).eq(true)),
+                    ),
+            )
+            .to_owned();
+        let restarted = self
+            .database
+            .execute(self.database.get_database_backend().build(&update))
+            .await?
+            .rows_affected()
+            == 1;
+        if restarted {
+            // Files deleted from disk come back with the new download.
+            let files = Query::update()
+                .table(Alias::new(FILES))
+                .value(Alias::new("purged_at"), Option::<DateTime<Utc>>::None)
+                .and_where(Expr::col(Alias::new("torrent_id")).eq(id))
+                .to_owned();
+            self.database
+                .execute(self.database.get_database_backend().build(&files))
+                .await?;
+        }
+        Ok(restarted)
     }
 
     /// Records TJXY switching sequential download on or off.
@@ -392,6 +516,46 @@ impl BtRepository<'_> {
             .collect()
     }
 
+    /// One user's traffic rows from `since` (inclusive), oldest first.
+    ///
+    /// # Errors
+    ///
+    /// Returns database errors.
+    pub async fn user_traffic_since(
+        &self,
+        user_id: Uuid,
+        since: NaiveDate,
+    ) -> Result<Vec<BtTrafficRecord>, BtRepositoryError> {
+        Ok(self
+            .traffic_since(since)
+            .await?
+            .into_iter()
+            .filter(|row| row.user_id == Some(user_id))
+            .collect())
+    }
+
+    /// Traffic that counts against each user's quota from `since` (inclusive): downloads
+    /// attributed to them plus what they streamed or downloaded from the drive.
+    ///
+    /// # Errors
+    ///
+    /// Returns database errors.
+    pub async fn quota_traffic_since(
+        &self,
+        since: NaiveDate,
+    ) -> Result<HashMap<Uuid, i64>, BtRepositoryError> {
+        let mut used = HashMap::<Uuid, i64>::new();
+        for row in self.traffic_since(since).await? {
+            if let Some(user_id) = row.user_id {
+                let total = used.entry(user_id).or_default();
+                *total = total
+                    .saturating_add(row.downloaded_bytes)
+                    .saturating_add(row.stream_bytes);
+            }
+        }
+        Ok(used)
+    }
+
     /// Deletes traffic rows older than `before`.
     ///
     /// # Errors
@@ -420,25 +584,11 @@ impl BtRepository<'_> {
             .await?
             .map(|settings| settings.defaults)
             .unwrap_or_default();
-        let query = Query::select()
-            .columns(["quota_bytes", "max_active"].map(Alias::new))
-            .from(Alias::new(ACCESS))
-            .and_where(Expr::col(Alias::new("user_id")).eq(user_id))
-            .to_owned();
-        let row = self
-            .database
-            .query_one(self.database.get_database_backend().build(&query))
-            .await?;
-        let (quota_override, active_override) = match row {
-            Some(row) => (
-                row.try_get::<Option<i64>>("", "quota_bytes")?,
-                row.try_get::<Option<i32>>("", "max_active")?,
-            ),
-            None => (None, None),
-        };
+        let own = self.access_override(user_id).await?.unwrap_or_default();
         Ok(BtQuota {
-            quota_bytes: quota_override.or(defaults.quota_bytes),
-            max_active: active_override.or(defaults.max_active),
+            quota_bytes: own.quota_bytes.or(defaults.quota_bytes),
+            max_active: own.max_active.or(defaults.max_active),
+            traffic_quota_bytes: own.traffic_quota_bytes.or(defaults.traffic_quota_bytes),
         })
     }
 
@@ -464,14 +614,15 @@ impl BtRepository<'_> {
     pub async fn set_user_quota(
         &self,
         user_id: Uuid,
-        quota_bytes: Option<i64>,
-        max_active: Option<i32>,
+        quota: BtAccessOverride,
     ) -> Result<bool, BtRepositoryError> {
-        validate_quota(quota_bytes, max_active)?;
+        validate_quota(quota.quota_bytes, quota.max_active)?;
+        validate_quota(quota.traffic_quota_bytes, None)?;
         let update = Query::update()
             .table(Alias::new(ACCESS))
-            .value(Alias::new("quota_bytes"), quota_bytes)
-            .value(Alias::new("max_active"), max_active)
+            .value(Alias::new("quota_bytes"), quota.quota_bytes)
+            .value(Alias::new("max_active"), quota.max_active)
+            .value(Alias::new("traffic_quota_bytes"), quota.traffic_quota_bytes)
             .and_where(Expr::col(Alias::new("user_id")).eq(user_id))
             .to_owned();
         let backend = self.database.get_database_backend();
@@ -496,19 +647,21 @@ impl BtRepository<'_> {
     pub async fn user_summaries(&self) -> Result<Vec<BtUserSummary>, BtRepositoryError> {
         let backend = self.database.get_database_backend();
         let access = Query::select()
-            .columns(["user_id", "quota_bytes", "max_active"].map(Alias::new))
+            .columns(
+                [
+                    "user_id",
+                    "quota_bytes",
+                    "max_active",
+                    "traffic_quota_bytes",
+                ]
+                .map(Alias::new),
+            )
             .from(Alias::new(ACCESS))
             .to_owned();
         let mut granted = HashMap::new();
         for row in self.database.query_all(backend.build(&access)).await? {
             let user_id: Uuid = row.try_get("", "user_id")?;
-            granted.insert(
-                user_id,
-                (
-                    row.try_get::<Option<i64>>("", "quota_bytes")?,
-                    row.try_get::<Option<i32>>("", "max_active")?,
-                ),
-            );
+            granted.insert(user_id, access_from_row(&row)?);
         }
         let mut usage = self.usage_by_user(None).await?;
         let users = Query::select()
@@ -533,8 +686,9 @@ impl BtRepository<'_> {
                     .try_get::<Option<DateTime<Utc>>>("", "disabled_at")?
                     .is_some(),
                 granted: access.is_some(),
-                quota_override: access.and_then(|(quota, _)| quota),
-                max_active_override: access.and_then(|(_, active)| active),
+                quota_override: access.and_then(|access| access.quota_bytes),
+                max_active_override: access.and_then(|access| access.max_active),
+                traffic_quota_override: access.and_then(|access| access.traffic_quota_bytes),
                 usage: user_usage,
             });
         }
@@ -645,8 +799,7 @@ impl BtRepository<'_> {
             .collect()
     }
 
-    /// A granted user's own quota override as `(quota_bytes, max_active)`; `None` when the user
-    /// has not been granted the BT space.
+    /// A granted user's own limits; `None` when the user has not been granted the BT space.
     ///
     /// # Errors
     ///
@@ -654,21 +807,17 @@ impl BtRepository<'_> {
     pub async fn access_override(
         &self,
         user_id: Uuid,
-    ) -> Result<Option<(Option<i64>, Option<i32>)>, BtRepositoryError> {
+    ) -> Result<Option<BtAccessOverride>, BtRepositoryError> {
         let query = Query::select()
-            .columns(["quota_bytes", "max_active"].map(Alias::new))
+            .columns(["quota_bytes", "max_active", "traffic_quota_bytes"].map(Alias::new))
             .from(Alias::new(ACCESS))
             .and_where(Expr::col(Alias::new("user_id")).eq(user_id))
             .to_owned();
         self.database
             .query_one(self.database.get_database_backend().build(&query))
             .await?
-            .map(|row| {
-                Ok((
-                    row.try_get("", "quota_bytes")?,
-                    row.try_get("", "max_active")?,
-                ))
-            })
+            .as_ref()
+            .map(access_from_row)
             .transpose()
     }
 
@@ -855,6 +1004,7 @@ impl BtRepository<'_> {
         &self,
         user_id: Option<Uuid>,
     ) -> Result<HashMap<Uuid, BtUsage>, BtRepositoryError> {
+        let backend = self.database.get_database_backend();
         let owner = Alias::new("owner");
         let torrent = Alias::new("torrent");
         let mut query = Query::select();
@@ -864,12 +1014,20 @@ impl BtRepository<'_> {
                 Alias::new("user_id"),
             )
             .expr_as(
+                Expr::col((torrent.clone(), Alias::new("id"))),
+                Alias::new("torrent_id"),
+            )
+            .expr_as(
                 Expr::col((torrent.clone(), Alias::new("state"))),
                 Alias::new("state"),
             )
             .expr_as(
                 Expr::col((torrent.clone(), Alias::new("paused"))),
                 Alias::new("paused"),
+            )
+            .expr_as(
+                Expr::col((torrent.clone(), Alias::new("quota_paused"))),
+                Alias::new("quota_paused"),
             )
             .expr_as(
                 Expr::col((torrent.clone(), Alias::new("total_size"))),
@@ -889,24 +1047,101 @@ impl BtRepository<'_> {
         if let Some(user_id) = user_id {
             query.and_where(Expr::col((owner, Alias::new("user_id"))).eq(user_id));
         }
+        let with_files = self.torrents_with_files().await?;
+        let linked = self.linked_bytes(user_id).await?;
         let mut usage = HashMap::<Uuid, BtUsage>::new();
-        for row in self
-            .database
-            .query_all(self.database.get_database_backend().build(&query))
-            .await?
-        {
-            let entry = usage.entry(row.try_get("", "user_id")?).or_default();
+        for row in self.database.query_all(backend.build(&query)).await? {
+            let owner_id: Uuid = row.try_get("", "user_id")?;
+            let torrent_id: Uuid = row.try_get("", "torrent_id")?;
+            let entry = usage.entry(owner_id).or_default();
             let state = BtTorrentState::parse(&row.try_get::<String>("", "state")?)?;
             entry.torrents += 1;
-            entry.used_bytes = entry
-                .used_bytes
-                .saturating_add(row.try_get::<i64>("", "total_size")?.max(0));
-            if state == BtTorrentState::Downloading && !row.try_get::<bool>("", "paused")? {
+            let bytes = if with_files.contains(&torrent_id) {
+                linked.get(&(owner_id, torrent_id)).copied().unwrap_or(0)
+            } else {
+                row.try_get::<i64>("", "total_size")?.max(0)
+            };
+            entry.used_bytes = entry.used_bytes.saturating_add(bytes);
+            if state == BtTorrentState::Downloading
+                && !row.try_get::<bool>("", "paused")?
+                && !row.try_get::<bool>("", "quota_paused")?
+            {
                 entry.active += 1;
             }
         }
         Ok(usage)
     }
+
+    /// Torrents whose file list is known.
+    async fn torrents_with_files(&self) -> Result<HashSet<Uuid>, BtRepositoryError> {
+        let query = Query::select()
+            .distinct()
+            .expr(Expr::col(Alias::new("torrent_id")))
+            .from(Alias::new(FILES))
+            .to_owned();
+        self.database
+            .query_all(self.database.get_database_backend().build(&query))
+            .await?
+            .iter()
+            .map(|row| Ok(row.try_get("", "torrent_id")?))
+            .collect()
+    }
+
+    /// Bytes of the files each user links to, by `(user, torrent)`. Deleted files no longer
+    /// count.
+    async fn linked_bytes(
+        &self,
+        user_id: Option<Uuid>,
+    ) -> Result<HashMap<(Uuid, Uuid), i64>, BtRepositoryError> {
+        let node = Alias::new("node");
+        let file = Alias::new("file");
+        let mut query = Query::select();
+        query
+            .expr_as(
+                Expr::col((node.clone(), Alias::new("user_id"))),
+                Alias::new("user_id"),
+            )
+            .expr_as(
+                Expr::col((file.clone(), Alias::new("torrent_id"))),
+                Alias::new("torrent_id"),
+            )
+            .expr_as(
+                Expr::col((file.clone(), Alias::new("size"))),
+                Alias::new("size"),
+            )
+            .from_as(Alias::new(NODES), node.clone())
+            .join_as(
+                sea_orm::sea_query::JoinType::InnerJoin,
+                Alias::new(FILES),
+                file.clone(),
+                Expr::col((file.clone(), Alias::new("id")))
+                    .equals((node.clone(), Alias::new("file_id"))),
+            )
+            .and_where(Expr::col((node.clone(), Alias::new("kind"))).eq(BtNodeKind::File.as_str()))
+            .and_where(Expr::col((file, Alias::new("purged_at"))).is_null());
+        if let Some(user_id) = user_id {
+            query.and_where(Expr::col((node, Alias::new("user_id"))).eq(user_id));
+        }
+        let mut linked = HashMap::<(Uuid, Uuid), i64>::new();
+        for row in self
+            .database
+            .query_all(self.database.get_database_backend().build(&query))
+            .await?
+        {
+            let key = (row.try_get("", "user_id")?, row.try_get("", "torrent_id")?);
+            let total = linked.entry(key).or_default();
+            *total = total.saturating_add(row.try_get::<i64>("", "size")?.max(0));
+        }
+        Ok(linked)
+    }
+}
+
+fn access_from_row(row: &sea_orm::QueryResult) -> Result<BtAccessOverride, BtRepositoryError> {
+    Ok(BtAccessOverride {
+        quota_bytes: row.try_get("", "quota_bytes")?,
+        max_active: row.try_get("", "max_active")?,
+        traffic_quota_bytes: row.try_get("", "traffic_quota_bytes")?,
+    })
 }
 
 pub(super) fn validate_limit_value(limit: Option<i64>) -> Result<(), BtRepositoryError> {
@@ -968,5 +1203,22 @@ mod tests {
         assert!(validate_quota(Some(0), Some(0)).is_ok());
         assert!(validate_quota(Some(-1), None).is_err());
         assert!(validate_quota(None, Some(MAX_ACTIVE + 1)).is_err());
+        assert!(BtPolicy::default().validate().is_ok());
+        for policy in [
+            BtPolicy {
+                live_interval_seconds: 0,
+                cleanup_grace_days: 7,
+            },
+            BtPolicy {
+                live_interval_seconds: 6,
+                cleanup_grace_days: 7,
+            },
+            BtPolicy {
+                live_interval_seconds: 1,
+                cleanup_grace_days: -1,
+            },
+        ] {
+            assert!(policy.validate().is_err(), "{policy:?}");
+        }
     }
 }

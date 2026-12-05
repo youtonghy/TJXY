@@ -1,8 +1,9 @@
 //! Persistence for the per-user BT download space.
 //!
 //! A torrent is stored once per info-hash and shared by every user who submitted it; ownership
-//! rows decide who can see and play it. Nothing here is visible to the media library catalog.
-//! Magnet links and torrent files are never stored.
+//! rows decide who can see and play it. Each owner organises the files in their own drive
+//! (`drive`), which only links to the shared files. Nothing here is visible to the media library
+//! catalog. Magnet links and torrent files are never stored.
 
 use chrono::{DateTime, Utc};
 use sea_orm::{
@@ -14,11 +15,16 @@ use uuid::Uuid;
 
 use crate::download::{DownloadTaskProgress, clip, is_unique_violation, validate_label};
 
+mod drive;
 mod management;
 
+pub use drive::{
+    BtCleanupFile, BtCleanupReport, BtCleanupTorrent, BtDriveEntry, BtDriveNode, BtNodeKind,
+    BtPurgeBatch,
+};
 pub use management::{
-    BtDefaults, BtPosition, BtQuota, BtTorrentFilter, BtTorrentSummary, BtTrafficRecord,
-    BtTransfer, BtUsage, BtUserSummary,
+    BtAccessOverride, BtDefaults, BtPolicy, BtPosition, BtQuota, BtTorrentFilter, BtTorrentSummary,
+    BtTrafficRecord, BtTransfer, BtUsage, BtUserSummary,
 };
 
 const SETTINGS: &str = "bt_settings";
@@ -29,6 +35,8 @@ const FILES: &str = "bt_files";
 const TICKETS: &str = "bt_playback_tickets";
 const TRAFFIC: &str = "bt_traffic_daily";
 const POSITIONS: &str = "bt_playback_positions";
+const NODES: &str = "bt_drive_nodes";
+const DROPS: &str = "bt_file_drops";
 const SETTINGS_ROW: i32 = 1;
 const PATH_MAX_CHARS: usize = 1024;
 const FILE_PATH_MAX_CHARS: usize = 2048;
@@ -45,6 +53,8 @@ pub enum BtRepositoryError {
     RevisionConflict,
     #[error("a BT torrent with this info-hash already exists")]
     DuplicateTorrent,
+    #[error("a drive entry with this name already exists in the folder")]
+    NameTaken,
     #[error("BT repository database operation failed: {0}")]
     Database(#[from] DbErr),
     #[error("BT repository rollback failed after {original}: {rollback}")]
@@ -58,6 +68,7 @@ pub struct BtSettings {
     /// Absolute folder on this host; each torrent is saved in `<root_path>/<info-hash>`.
     pub root_path: String,
     pub defaults: BtDefaults,
+    pub policy: BtPolicy,
     pub revision: i64,
     pub updated_at: DateTime<Utc>,
 }
@@ -112,6 +123,8 @@ pub struct NewBtTorrent {
     pub upload_limit: Option<i64>,
 }
 
+// One field per column of `bt_torrents`; the flags are independent of each other.
+#[allow(clippy::struct_excessive_bools)]
 #[derive(Clone, Debug, PartialEq)]
 pub struct BtTorrentRecord {
     pub id: Uuid,
@@ -132,6 +145,15 @@ pub struct BtTorrentRecord {
     pub uploaded_bytes: i64,
     /// Paused by an administrator.
     pub paused: bool,
+    /// Paused because every owner used up their monthly traffic quota.
+    pub quota_paused: bool,
+    /// Removed from the download client while keeping its files, so TJXY could delete files no
+    /// user links to any more; it no longer seeds and TJXY deletes its folder itself.
+    pub detached: bool,
+    /// When the last owner left a completed torrent; it is deleted after the grace period.
+    pub released_at: Option<DateTime<Utc>>,
+    /// When an owner last asked to retry a failed or missing download.
+    pub retried_at: Option<DateTime<Utc>>,
     /// TJXY asked the client to download in order for playback.
     pub sequential: bool,
     /// The torrent pushed an owner past their storage quota once its size became known.
@@ -187,6 +209,10 @@ pub struct BtFileRecord {
     pub relative_path: String,
     pub size: i64,
     pub media_kind: BtMediaKind,
+    /// When the last drive entry linking to this file was deleted.
+    pub unreferenced_at: Option<DateTime<Utc>>,
+    /// When the file was deleted from disk because nobody linked to it any more.
+    pub purged_at: Option<DateTime<Utc>>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -233,6 +259,9 @@ impl<'connection> BtRepository<'connection> {
                     "default_max_active",
                     "default_download_limit",
                     "default_upload_limit",
+                    "default_traffic_quota_bytes",
+                    "live_interval_seconds",
+                    "cleanup_grace_days",
                 ]
                 .map(Alias::new),
             )
@@ -251,6 +280,11 @@ impl<'connection> BtRepository<'connection> {
                         max_active: row.try_get("", "default_max_active")?,
                         download_limit: row.try_get("", "default_download_limit")?,
                         upload_limit: row.try_get("", "default_upload_limit")?,
+                        traffic_quota_bytes: row.try_get("", "default_traffic_quota_bytes")?,
+                    },
+                    policy: BtPolicy {
+                        live_interval_seconds: row.try_get("", "live_interval_seconds")?,
+                        cleanup_grace_days: row.try_get("", "cleanup_grace_days")?,
                     },
                     revision: row.try_get("", "revision")?,
                     updated_at: row.try_get("", "updated_at")?,
@@ -269,10 +303,12 @@ impl<'connection> BtRepository<'connection> {
         client_id: Uuid,
         root_path: &str,
         defaults: &BtDefaults,
+        policy: BtPolicy,
         expected_revision: Option<i64>,
     ) -> Result<BtSettings, BtRepositoryError> {
         validate_text(root_path, PATH_MAX_CHARS)?;
         defaults.validate()?;
+        policy.validate()?;
         let backend = self.database.get_database_backend();
         let now = Utc::now();
         let result = if let Some(revision) = expected_revision {
@@ -287,6 +323,15 @@ impl<'connection> BtRepository<'connection> {
                     defaults.download_limit,
                 )
                 .value(Alias::new("default_upload_limit"), defaults.upload_limit)
+                .value(
+                    Alias::new("default_traffic_quota_bytes"),
+                    defaults.traffic_quota_bytes,
+                )
+                .value(
+                    Alias::new("live_interval_seconds"),
+                    policy.live_interval_seconds,
+                )
+                .value(Alias::new("cleanup_grace_days"), policy.cleanup_grace_days)
                 .value(Alias::new("revision"), revision + 1)
                 .value(Alias::new("updated_at"), now)
                 .and_where(Expr::col(Alias::new("id")).eq(SETTINGS_ROW))
@@ -307,6 +352,9 @@ impl<'connection> BtRepository<'connection> {
                         "default_max_active",
                         "default_download_limit",
                         "default_upload_limit",
+                        "default_traffic_quota_bytes",
+                        "live_interval_seconds",
+                        "cleanup_grace_days",
                     ]
                     .map(Alias::new),
                 )
@@ -320,6 +368,9 @@ impl<'connection> BtRepository<'connection> {
                     defaults.max_active.into(),
                     defaults.download_limit.into(),
                     defaults.upload_limit.into(),
+                    defaults.traffic_quota_bytes.into(),
+                    policy.live_interval_seconds.into(),
+                    policy.cleanup_grace_days.into(),
                 ])
                 .to_owned();
             self.database.execute(backend.build(&insert)).await
@@ -495,6 +546,7 @@ impl<'connection> BtRepository<'connection> {
             let touch = Query::update()
                 .table(Alias::new(TORRENTS))
                 .value(Alias::new("updated_at"), Utc::now())
+                .value(Alias::new("released_at"), Option::<DateTime<Utc>>::None)
                 .and_where(Expr::col(Alias::new("id")).eq(torrent_id))
                 .and_where(Expr::col(Alias::new("state")).ne(BtTorrentState::Removing.as_str()))
                 .to_owned();
@@ -519,7 +571,9 @@ impl<'connection> BtRepository<'connection> {
         finish(transaction, result).await
     }
 
-    /// Removes one user's ownership. Returns `false` when they did not own it.
+    /// Removes one user's ownership together with their drive entries for the torrent. Returns
+    /// `false` when they did not own it. Nothing on disk changes here; files nobody links to any
+    /// more are deleted later by the cleanup.
     ///
     /// # Errors
     ///
@@ -529,39 +583,57 @@ impl<'connection> BtRepository<'connection> {
         torrent_id: Uuid,
         user_id: Uuid,
     ) -> Result<bool, BtRepositoryError> {
-        let backend = self.database.get_database_backend();
-        let delete = Query::delete()
-            .from_table(Alias::new(OWNERS))
-            .and_where(Expr::col(Alias::new("torrent_id")).eq(torrent_id))
-            .and_where(Expr::col(Alias::new("user_id")).eq(user_id))
-            .to_owned();
-        let removed = self
-            .database
-            .execute(backend.build(&delete))
-            .await?
-            .rows_affected()
-            == 1;
+        let transaction = self.database.begin().await?;
+        let result = async {
+            let backend = transaction.get_database_backend();
+            let delete = Query::delete()
+                .from_table(Alias::new(OWNERS))
+                .and_where(Expr::col(Alias::new("torrent_id")).eq(torrent_id))
+                .and_where(Expr::col(Alias::new("user_id")).eq(user_id))
+                .to_owned();
+            if transaction
+                .execute(backend.build(&delete))
+                .await?
+                .rows_affected()
+                != 1
+            {
+                return Ok(false);
+            }
+            drive::unlink_torrent(&transaction, torrent_id, Some(user_id)).await?;
+            Ok(true)
+        }
+        .await;
+        let removed = finish(transaction, result).await?;
         if removed {
             self.delete_tickets_for_torrent_user(torrent_id, Some(user_id))
                 .await?;
+            self.sweep_references().await?;
         }
         Ok(removed)
     }
 
-    /// Removes every owner of a torrent (administrator removal).
+    /// Removes every owner of a torrent and their drive entries (administrator removal).
     ///
     /// # Errors
     ///
     /// Returns database errors.
     pub async fn remove_all_owners(&self, torrent_id: Uuid) -> Result<(), BtRepositoryError> {
-        let delete = Query::delete()
-            .from_table(Alias::new(OWNERS))
-            .and_where(Expr::col(Alias::new("torrent_id")).eq(torrent_id))
-            .to_owned();
-        self.database
-            .execute(self.database.get_database_backend().build(&delete))
+        let transaction = self.database.begin().await?;
+        let result = async {
+            let delete = Query::delete()
+                .from_table(Alias::new(OWNERS))
+                .and_where(Expr::col(Alias::new("torrent_id")).eq(torrent_id))
+                .to_owned();
+            transaction
+                .execute(transaction.get_database_backend().build(&delete))
+                .await?;
+            drive::unlink_torrent(&transaction, torrent_id, None).await
+        }
+        .await;
+        finish(transaction, result).await?;
+        self.delete_tickets_for_torrent_user(torrent_id, None)
             .await?;
-        self.delete_tickets_for_torrent_user(torrent_id, None).await
+        self.sweep_references().await
     }
 
     /// Loads a torrent only if this user owns it.
@@ -681,16 +753,26 @@ impl<'connection> BtRepository<'connection> {
         .await
     }
 
-    /// Ids of torrents nobody owns any more and that are not yet being removed.
+    /// Ids of torrents nobody owns any more and that are not yet being removed. A completed
+    /// torrent is kept until it was released at or before `released_before`, so an owner who
+    /// changes their mind gets it back without downloading it again.
     ///
     /// # Errors
     ///
     /// Returns database errors.
-    pub async fn unowned_ids(&self) -> Result<Vec<Uuid>, BtRepositoryError> {
+    pub async fn unowned_ids(
+        &self,
+        released_before: DateTime<Utc>,
+    ) -> Result<Vec<Uuid>, BtRepositoryError> {
         let query = Query::select()
             .expr(Expr::col(Alias::new("id")))
             .from(Alias::new(TORRENTS))
             .and_where(Expr::col(Alias::new("state")).ne(BtTorrentState::Removing.as_str()))
+            .cond_where(
+                Cond::any()
+                    .add(Expr::col(Alias::new("state")).ne(BtTorrentState::Completed.as_str()))
+                    .add(Expr::col(Alias::new("released_at")).lte(released_before)),
+            )
             .and_where(
                 Expr::col(Alias::new("id")).not_in_subquery(
                     Query::select()
@@ -948,6 +1030,17 @@ impl<'connection> BtRepository<'connection> {
                 .and_where(Expr::col(Alias::new("file_id")).in_subquery(file_ids(id)))
                 .to_owned();
             transaction.execute(backend.build(&positions)).await?;
+            let drops = Query::delete()
+                .from_table(Alias::new(DROPS))
+                .and_where(Expr::col(Alias::new("file_id")).in_subquery(file_ids(id)))
+                .to_owned();
+            transaction.execute(backend.build(&drops)).await?;
+            let nodes = Query::delete()
+                .from_table(Alias::new(NODES))
+                .and_where(Expr::col(Alias::new("kind")).eq(BtNodeKind::File.as_str()))
+                .and_where(Expr::col(Alias::new("torrent_id")).eq(id))
+                .to_owned();
+            transaction.execute(backend.build(&nodes)).await?;
             // Explicit rather than relying on SQLite foreign-key enforcement being enabled.
             for (table, column) in [(FILES, "torrent_id"), (OWNERS, "torrent_id")] {
                 let delete = Query::delete()
@@ -989,7 +1082,8 @@ impl<'connection> BtRepository<'connection> {
             .collect()
     }
 
-    /// Loads a file and its torrent, only if this user owns that torrent and it is completed or
+    /// Loads a file and its torrent, only if this user owns that torrent, still links to the
+    /// file in their drive, the file was not deleted from disk, and the torrent is completed or
     /// still downloading (files of a downloading torrent may be partially present).
     ///
     /// # Errors
@@ -1002,6 +1096,17 @@ impl<'connection> BtRepository<'connection> {
     ) -> Result<Option<(BtFileRecord, BtTorrentRecord)>, BtRepositoryError> {
         let query = file_select()
             .and_where(Expr::col(Alias::new("id")).eq(file_id))
+            .and_where(Expr::col(Alias::new("purged_at")).is_null())
+            .and_where(
+                Expr::col(Alias::new("id")).in_subquery(
+                    Query::select()
+                        .expr(Expr::col(Alias::new("file_id")))
+                        .from(Alias::new(NODES))
+                        .and_where(Expr::col(Alias::new("user_id")).eq(user_id))
+                        .and_where(Expr::col(Alias::new("file_id")).eq(file_id))
+                        .to_owned(),
+                ),
+            )
             .limit(1)
             .to_owned();
         let Some(file) = self
@@ -1205,7 +1310,7 @@ pub(crate) async fn delete_for_user_on<Connection: ConnectionTrait>(
     connection: &Connection,
     user_id: Uuid,
 ) -> Result<(), DbErr> {
-    for table in [TICKETS, POSITIONS, TRAFFIC, OWNERS, ACCESS] {
+    for table in [TICKETS, POSITIONS, TRAFFIC, NODES, DROPS, OWNERS, ACCESS] {
         let delete = Query::delete()
             .from_table(Alias::new(table))
             .and_where(Expr::col(Alias::new("user_id")).eq(user_id))
@@ -1333,7 +1438,13 @@ async fn write_files<Connection: ConnectionTrait>(
             .map(|file| file.id)
             .collect::<Vec<_>>();
         for chunk in stale.chunks(FILE_INSERT_CHUNK) {
-            for (table, column) in [(TICKETS, "file_id"), (POSITIONS, "file_id"), (FILES, "id")] {
+            for (table, column) in [
+                (TICKETS, "file_id"),
+                (POSITIONS, "file_id"),
+                (NODES, "file_id"),
+                (DROPS, "file_id"),
+                (FILES, "id"),
+            ] {
                 let delete = Query::delete()
                     .from_table(Alias::new(table))
                     .and_where(Expr::col(Alias::new(column)).is_in(chunk.iter().copied()))
@@ -1399,6 +1510,10 @@ fn torrent_select() -> SelectStatement {
                 "created_at",
                 "updated_at",
                 "completed_at",
+                "quota_paused",
+                "detached",
+                "released_at",
+                "retried_at",
             ]
             .map(Alias::new),
         )
@@ -1416,6 +1531,8 @@ fn file_select() -> SelectStatement {
                 "relative_path",
                 "size",
                 "media_kind",
+                "unreferenced_at",
+                "purged_at",
             ]
             .map(Alias::new),
         )
@@ -1440,6 +1557,10 @@ fn torrent_from_row(row: &QueryResult) -> Result<BtTorrentRecord, BtRepositoryEr
         downloaded_bytes: row.try_get("", "downloaded_bytes")?,
         uploaded_bytes: row.try_get("", "uploaded_bytes")?,
         paused: row.try_get("", "paused")?,
+        quota_paused: row.try_get("", "quota_paused")?,
+        detached: row.try_get("", "detached")?,
+        released_at: row.try_get("", "released_at")?,
+        retried_at: row.try_get("", "retried_at")?,
         sequential: row.try_get("", "sequential")?,
         over_quota: row.try_get("", "over_quota")?,
         download_limit: row.try_get("", "download_limit")?,
@@ -1458,6 +1579,8 @@ fn file_from_row(row: &QueryResult) -> Result<BtFileRecord, BtRepositoryError> {
         relative_path: row.try_get("", "relative_path")?,
         size: row.try_get("", "size")?,
         media_kind: BtMediaKind::parse(&row.try_get::<String>("", "media_kind")?)?,
+        unreferenced_at: row.try_get("", "unreferenced_at")?,
+        purged_at: row.try_get("", "purged_at")?,
     })
 }
 
