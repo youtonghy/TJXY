@@ -19,15 +19,16 @@ export function BtUsersPanel({ onShowTorrents }: { onShowTorrents: (userId: stri
   }
   return (
     <section className="space-y-4">
-      <p className="text-sm text-muted">{tr('Shared torrents count their full size against every owner. Administrators have no quota.', '共享种子按完整大小计入每位持有者的配额。管理员不受配额限制。')}</p>
+      <p className="text-sm text-muted">{tr('Every file counts its full size for each user who keeps it in their drive. Traffic is counted per calendar month. Administrators have no quota.', '每个文件按完整大小计入保留它的每位用户。流量按自然月统计。管理员不受配额限制。')}</p>
       <Table variant="secondary">
         <Table.ScrollContainer className="overflow-auto">
-          <Table.Content aria-label={tr('BT users', 'BT 用户')} className="min-w-[60rem] table-fixed">
+          <Table.Content aria-label={tr('BT users', 'BT 用户')} className="min-w-[72rem] table-fixed">
             <Table.Header>
               <Table.Column isRowHeader>{tr('User', '用户')}</Table.Column>
               <Table.Column className="w-32">{tr('BT access', 'BT 权限')}</Table.Column>
               <Table.Column className="w-64">{tr('Storage', '容量')}</Table.Column>
-              <Table.Column className="w-36">{tr('Downloading', '下载中')}</Table.Column>
+              <Table.Column className="w-56">{tr('Traffic this month', '本月流量')}</Table.Column>
+              <Table.Column className="w-28">{tr('Downloading', '下载中')}</Table.Column>
               <Table.Column className="w-36 text-right">{tr('Streamed (30 days)', '播放流量（30 天）')}</Table.Column>
               <Table.Column className="w-24 text-right">{tr('Actions', '操作')}</Table.Column>
             </Table.Header>
@@ -59,6 +60,13 @@ export function BtUsersPanel({ onShowTorrents }: { onShowTorrents: (userId: stri
                         {`${formatBytes(user.usedBytes)} / ${quota === null ? tr('unlimited', '不限') : formatBytes(quota)}`}
                         {user.quotaOverride !== null && ` · ${tr('custom', '单独设置')}`}
                         {` · ${String(user.torrents)} ${tr('torrents', '个种子')}`}
+                      </p>
+                    </Table.Cell>
+                    <Table.Cell>
+                      <UsageBar label={`${user.username} ${tr('traffic', '流量')}`} limit={user.effectiveTrafficQuotaBytes} used={user.trafficUsedBytes} />
+                      <p className="mt-1 text-xs tabular-nums text-muted">
+                        {`${formatBytes(user.trafficUsedBytes)} / ${user.effectiveTrafficQuotaBytes === null ? tr('unlimited', '不限') : formatBytes(user.effectiveTrafficQuotaBytes)}`}
+                        {user.trafficQuotaOverride !== null && ` · ${tr('custom', '单独设置')}`}
                       </p>
                     </Table.Cell>
                     <Table.Cell>
@@ -108,17 +116,19 @@ function UserDialog({ user, onClose, onSaved }: { user: BtUserSummary; onClose: 
   const [enabled, setEnabled] = useState(user.enabled);
   const [quota, setQuota] = useState(toUnitText(user.quotaOverride, GIB));
   const [maxActive, setMaxActive] = useState(user.maxActiveOverride === null ? '' : String(user.maxActiveOverride));
+  const [traffic, setTraffic] = useState(toUnitText(user.trafficQuotaOverride, GIB));
   const [pending, setPending] = useState(false);
   const [failed, setFailed] = useState(false);
   const quotaBytes = parseUnitText(quota, GIB);
   const maxActiveCount = parseCountText(maxActive);
-  const invalid = quotaBytes === undefined || maxActiveCount === undefined;
+  const trafficQuotaBytes = parseUnitText(traffic, GIB);
+  const invalid = quotaBytes === undefined || maxActiveCount === undefined || trafficQuotaBytes === undefined;
   const save = async () => {
-    if (invalid) return;
+    if (quotaBytes === undefined || maxActiveCount === undefined || trafficQuotaBytes === undefined) return;
     setPending(true);
     setFailed(false);
     try {
-      await saveBtUser(user.userId, enabled, quotaBytes, maxActiveCount);
+      await saveBtUser(user.userId, enabled, { quotaBytes, maxActive: maxActiveCount, trafficQuotaBytes });
       notify(tr('BT settings for the user saved.', '用户的 BT 设置已保存。'), { type: 'success' });
       onSaved();
     } catch (failure: unknown) {
@@ -153,6 +163,11 @@ function UserDialog({ user, onClose, onSaved }: { user: BtUserSummary; onClose: 
                     <Input inputMode="numeric" onChange={(event) => { setMaxActive(event.currentTarget.value); }} placeholder={tr('Default', '默认')} value={maxActive} />
                     <FieldError>{tr('Enter a whole number, or leave blank.', '请输入整数，或留空。')}</FieldError>
                   </TextField>
+                  <TextField fullWidth isInvalid={trafficQuotaBytes === undefined}>
+                    <Label>{tr('Monthly traffic (GiB)', '每月流量（GiB）')}</Label>
+                    <Input inputMode="decimal" onChange={(event) => { setTraffic(event.currentTarget.value); }} placeholder={tr('Default', '默认')} value={traffic} />
+                    <FieldError>{tr('Enter a number, or leave blank.', '请输入数字，或留空。')}</FieldError>
+                  </TextField>
                 </div>
                 <p className="text-xs text-muted">{tr('Blank fields use the defaults from the Settings tab.', '留空则使用“设置”标签中的默认值。')}</p>
                 {failed && <Alert status="danger"><Alert.Content><Alert.Description>{tr('The settings could not be saved.', '设置保存失败。')}</Alert.Description></Alert.Content></Alert>}
@@ -166,5 +181,15 @@ function UserDialog({ user, onClose, onSaved }: { user: BtUserSummary; onClose: 
         </Modal.Container>
       </Modal.Backdrop>
     </Modal>
+  );
+}
+
+function UsageBar({ label, used, limit }: { label: string; used: number; limit: number | null }) {
+  if (limit === null) return null;
+  const fraction = limit === 0 ? (used > 0 ? 1 : 0) : used / limit;
+  return (
+    <ProgressBar aria-label={label} color={fraction >= 1 ? 'danger' : fraction > 0.85 ? 'warning' : 'accent'} size="sm" value={Math.min(1, fraction) * 100}>
+      <ProgressBar.Track><ProgressBar.Fill /></ProgressBar.Track>
+    </ProgressBar>
   );
 }

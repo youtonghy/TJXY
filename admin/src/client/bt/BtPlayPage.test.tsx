@@ -2,7 +2,7 @@ import { fireEvent, render, screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { MemoryRouter, Route, Routes } from 'react-router-dom';
 
-import { BtTorrentPage } from './BtTorrentPage';
+import { BtPlayPage } from './BtPlayPage';
 
 const api = vi.hoisted(() => ({
   getBtTorrentFiles: vi.fn(),
@@ -36,13 +36,19 @@ beforeEach(() => {
   api.saveBtPosition.mockResolvedValue({ positionTicks: 600_000_000, durationTicks: 1_200_000_000, played: false });
 });
 
-function renderPage() {
+function renderPage(search = '') {
   return render(
-    <MemoryRouter initialEntries={[`/app/bt/${TORRENT_ID}`]}>
-      <Routes><Route element={<BtTorrentPage />} path="/app/bt/:id" /></Routes>
+    <MemoryRouter initialEntries={[`/app/bt/play/${TORRENT_ID}${search}`]}>
+      <Routes><Route element={<BtPlayPage />} path="/app/bt/play/:torrentId" /></Routes>
     </MemoryRouter>,
   );
 }
+
+it('starts the file chosen in the drive right away', async () => {
+  renderPage(`?file=${FILE_ID}`);
+  await waitFor(() => { expect(api.issueBtStream).toHaveBeenCalledWith(FILE_ID); });
+  expect(api.issueBtStream).toHaveBeenCalledTimes(1);
+});
 
 it('plays a file while it downloads, resumes from the saved position and saves it on pause', async () => {
   const user = userEvent.setup();

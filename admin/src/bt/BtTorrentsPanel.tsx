@@ -1,7 +1,7 @@
 import { Alert, Button, Input, Label, ListBox, Modal, ProgressBar, SearchField, Select, Table, TextField, Tooltip } from '@heroui/react';
 import { FolderOpen, Gauge, Pause, Play, RefreshCw, Trash2, UserMinus } from 'lucide-react';
 import { useLogoutIfAccessDenied, useNotify } from 'ra-core';
-import { useCallback, useState } from 'react';
+import { useCallback, useMemo, useState } from 'react';
 
 import { ApiError } from '../api/httpClient';
 import { useTranslate } from '../settings/i18n';
@@ -11,19 +11,24 @@ import { PageError } from '../ui/SystemPages';
 import {
   btStates,
   listBtSpaceTorrents,
+  openBtAdminEvents,
   removeBtSpaceOwner,
   removeBtSpaceTorrent,
   setBtSpaceLimits,
   setBtSpacePaused,
+  withAdminLive,
   type BtSpaceOwner,
   type BtSpaceTorrent,
   type BtState,
 } from './btAdminApi';
 import { formatBytes, formatPercent, formatRate, KIB, parseUnitText, toUnitText } from './btFormat';
 import { problemLabel, stateLabel, torrentStatus } from './btLabels';
+import { useBtLive } from './btLive';
 import { useBtLoad } from './useBtLoad';
 
 const POLL_MS = 5_000;
+/** While live updates arrive, the list itself only needs an occasional refresh. */
+const LIVE_POLL_MS = 30_000;
 const ALL = 'all';
 
 export function BtTorrentsPanel({ initialUserId, onShowFiles }: { initialUserId: string; onShowFiles: (id: string) => void }) {
@@ -36,7 +41,13 @@ export function BtTorrentsPanel({ initialUserId, onShowFiles }: { initialUserId:
     (signal: AbortSignal) => listBtSpaceTorrents({ state, userId, search }, signal),
     [state, userId, search],
   );
-  const { value: torrents, error, loading, reload } = useBtLoad(fetcher, POLL_MS);
+  const live = useBtLive(openBtAdminEvents);
+  const { value: listed, error, loading, reload } = useBtLoad(fetcher, live.connected ? LIVE_POLL_MS : POLL_MS);
+  const torrents = useMemo(() => {
+    if (listed === null || live.snapshot === null) return listed;
+    const byId = new Map(live.snapshot.torrents.map((item) => [item.id, item]));
+    return listed.map((torrent) => withAdminLive(torrent, byId.get(torrent.id)));
+  }, [listed, live.snapshot]);
   const refresh = () => { void reload(); };
   const filteredUser = userId === '' ? undefined : torrents?.flatMap((torrent) => torrent.owners).find((owner) => owner.userId === userId);
 

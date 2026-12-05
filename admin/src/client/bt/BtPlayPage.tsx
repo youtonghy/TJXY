@@ -1,8 +1,8 @@
 import { Alert, Button, Card, Chip, ProgressBar } from '@heroui/react';
 import { ArrowLeft, File, Music, Play, Video } from 'lucide-react';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { Link, useParams } from 'react-router-dom';
-import { formatBytes } from '../../clientReleases/releaseFormat';
+import { Link, useParams, useSearchParams } from 'react-router-dom';
+import { formatBytes } from '../../bt/btFormat';
 import { useTranslate } from '../../settings/i18n';
 import { getApiBaseUrl, isDesktopShell } from '../api/apiBase';
 import { DesktopPlayerSurface } from '../playback/DesktopPlayerSurface';
@@ -28,9 +28,13 @@ interface NowPlaying {
   startPositionTicks: number;
 }
 
-export function BtTorrentPage() {
+/** Plays the files of one torrent; `?file=` starts that file right away. */
+export function BtPlayPage() {
   const tr = useTranslate();
-  const { id = '' } = useParams();
+  const { torrentId: id = '' } = useParams();
+  const [searchParams] = useSearchParams();
+  const requestedFile = searchParams.get('file');
+  const autoStarted = useRef(false);
   const [torrent, setTorrent] = useState<BtTorrent>();
   const [files, setFiles] = useState<BtFile[]>([]);
   const [error, setError] = useState<unknown>();
@@ -41,26 +45,7 @@ export function BtTorrentPage() {
   const [refreshKey, setRefreshKey] = useState(0);
   const downloading = torrent?.state === 'Downloading';
 
-  useEffect(() => {
-    let active = true;
-    void getBtTorrentFiles(id)
-      .then((result) => {
-        if (!active) return;
-        setTorrent(result.torrent);
-        setFiles(result.files);
-        setError(undefined);
-      })
-      .catch((reason: unknown) => { if (active) setError(reason); });
-    return () => { active = false; };
-  }, [id, refreshKey]);
-
-  useEffect(() => {
-    if (!downloading) return undefined;
-    const timer = window.setInterval(() => { setRefreshKey((key) => key + 1); }, POLL_INTERVAL_MS);
-    return () => { window.clearInterval(timer); };
-  }, [downloading]);
-
-  const play = async (file: BtFile) => {
+  const play = useCallback(async (file: BtFile) => {
     setStartingId(file.id);
     setPlayError(undefined);
     setNotice(undefined);
@@ -76,7 +61,32 @@ export function BtTorrentPage() {
     } finally {
       setStartingId(undefined);
     }
-  };
+  }, [tr]);
+
+  useEffect(() => {
+    let active = true;
+    void getBtTorrentFiles(id)
+      .then((result) => {
+        if (!active) return;
+        setTorrent(result.torrent);
+        setFiles(result.files);
+        setError(undefined);
+        // A file chosen in the drive starts once, as soon as it is known.
+        const requested = autoStarted.current ? undefined : result.files.find((file) => file.id === requestedFile);
+        if (requested?.playable === true) {
+          autoStarted.current = true;
+          void play(requested);
+        }
+      })
+      .catch((reason: unknown) => { if (active) setError(reason); });
+    return () => { active = false; };
+  }, [id, refreshKey, requestedFile, play]);
+
+  useEffect(() => {
+    if (!downloading) return undefined;
+    const timer = window.setInterval(() => { setRefreshKey((key) => key + 1); }, POLL_INTERVAL_MS);
+    return () => { window.clearInterval(timer); };
+  }, [downloading]);
 
   const onPositionSaved = useCallback((fileId: string, position: BtPosition) => {
     setFiles((current) => current.map((file) => (file.id === fileId ? { ...file, position } : file)));
@@ -84,8 +94,8 @@ export function BtTorrentPage() {
 
   return (
     <div className="space-y-6">
-      <Link className="inline-flex items-center gap-1 text-sm text-muted hover:text-foreground" to="/app/bt">
-        <ArrowLeft aria-hidden="true" className="size-4" />{tr('Back to BT downloads', '返回 BT 下载')}
+      <Link className="inline-flex items-center gap-1 text-sm text-muted hover:text-foreground" to="/app/bt/files">
+        <ArrowLeft aria-hidden="true" className="size-4" />{tr('Back to files', '返回文件')}
       </Link>
       {error !== undefined && (
         <Alert role="alert" status="danger"><Alert.Content><Alert.Description>{btErrorMessage(error, tr)}</Alert.Description></Alert.Content></Alert>

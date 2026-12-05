@@ -2,17 +2,19 @@ import { Card, ProgressBar } from '@heroui/react';
 
 import { useTranslate } from '../settings/i18n';
 import { PageError } from '../ui/SystemPages';
-import { BtTrafficChart } from './BtTrafficPanel';
-import { btStates, getBtOverview } from './btAdminApi';
+import { BtTrafficChart } from './BtTrafficChart';
+import { btStates, getBtOverview, openBtAdminEvents } from './btAdminApi';
 import { formatBytes, formatRate } from './btFormat';
 import { stateLabel } from './btLabels';
+import { useBtLive } from './btLive';
 import { useBtLoad } from './useBtLoad';
 
-const POLL_MS = 5_000;
+const POLL_MS = 30_000;
 
 export function BtOverviewPanel() {
   const tr = useTranslate();
   const { value: overview, error, reload } = useBtLoad(getBtOverview, POLL_MS);
+  const live = useBtLive(openBtAdminEvents);
   if (overview === null) {
     return error === null ? null : <PageError error={error} headingLevel={2} onRetry={() => { void reload(); }} />;
   }
@@ -21,9 +23,13 @@ export function BtOverviewPanel() {
   return (
     <div className="space-y-6">
       <div className="grid gap-4 sm:grid-cols-2 xl:grid-cols-4">
-        <Stat label={tr('Download speed', '下载速度')} value={formatRate(overview.downloadRate)} />
-        <Stat label={tr('Upload speed', '上传速度')} value={formatRate(overview.uploadRate)} />
-        <Stat label={tr('Stored torrents', '已存储种子')} value={formatBytes(overview.totalSize)} />
+        <Stat label={tr('Download speed', '下载速度')} value={formatRate(live.snapshot?.downloadRate ?? overview.downloadRate)} />
+        <Stat label={tr('Upload speed', '上传速度')} value={formatRate(live.snapshot?.uploadRate ?? overview.uploadRate)} />
+        <Stat
+          detail={overview.pendingCleanupBytes > 0 ? `${formatBytes(overview.pendingCleanupBytes)} ${tr('waiting for cleanup', '等待清理')}` : undefined}
+          label={tr('Stored torrents', '已存储种子')}
+          value={formatBytes(overview.totalSize)}
+        />
         <Card>
           <Card.Header>
             <Card.Description>{tr('Disk of the BT folder', 'BT 文件夹所在磁盘')}</Card.Description>
@@ -48,18 +54,19 @@ export function BtOverviewPanel() {
           </span>
         ))}
       </div>
-      <BtTrafficChart traffic={overview.traffic} />
+      <BtTrafficChart days={overview.traffic.days} />
     </div>
   );
 }
 
-function Stat({ label, value }: { label: string; value: string }) {
+function Stat({ label, value, detail }: { label: string; value: string; detail?: string }) {
   return (
     <Card>
       <Card.Header>
         <Card.Description>{label}</Card.Description>
         <Card.Title className="tabular-nums">{value}</Card.Title>
       </Card.Header>
+      {detail !== undefined && <Card.Content><p className="text-xs text-muted">{detail}</p></Card.Content>}
     </Card>
   );
 }

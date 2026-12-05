@@ -48,3 +48,16 @@ export function parseCountText(text: string): number | null | undefined {
   const value = Number(trimmed);
   return value <= 1000 ? value : undefined;
 }
+
+/** A short duration such as "45s", "12m 5s", "3h 20m" or "2d 4h". */
+export function formatDuration(seconds: number): string {
+  const total = Math.max(0, Math.round(seconds));
+  const days = Math.floor(total / 86_400);
+  const hours = Math.floor((total % 86_400) / 3_600);
+  const minutes = Math.floor((total % 3_600) / 60);
+  const rest = total % 60;
+  if (days > 0) return `${String(days)}d ${String(hours)}h`;
+  if (hours > 0) return `${String(hours)}h ${String(minutes)}m`;
+  if (minutes > 0) return `${String(minutes)}m ${String(rest)}s`;
+  return `${String(rest)}s`;
+}

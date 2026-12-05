@@ -1,5 +1,6 @@
 import { Alert, Button, ListBox, ProgressBar, Select, Table } from '@heroui/react';
 import { Trash2 } from 'lucide-react';
+import { useNotify } from 'ra-core';
 import { useCallback, useState } from 'react';
 
 import { useTranslate } from '../settings/i18n';
@@ -8,9 +9,11 @@ import { StatusChip } from '../ui/StatusChip';
 import { PageError } from '../ui/SystemPages';
 import {
   deleteBtOrphan,
+  getBtCleanup,
   getBtSpaceFiles,
   listBtOrphans,
   listBtSpaceTorrents,
+  runBtCleanup,
   type BtOrphan,
 } from './btAdminApi';
 import { formatBytes, formatPercent } from './btFormat';
@@ -49,6 +52,7 @@ export function BtFilesPanel({ initialTorrentId, onSelect }: { initialTorrentId:
         {torrents.error !== null && <PageError error={torrents.error} headingLevel={2} onRetry={() => { void torrents.reload(); }} />}
         {torrentId !== '' && <TorrentFiles key={torrentId} torrentId={torrentId} />}
       </section>
+      <CleanupSection />
       <OrphanSection />
     </div>
   );
@@ -109,6 +113,89 @@ function TorrentFiles({ torrentId }: { torrentId: string }) {
         </Table>
       )}
     </div>
+  );
+}
+
+/** Files and torrents every user removed, waiting for the grace period before deletion. */
+function CleanupSection() {
+  const tr = useTranslate();
+  const notify = useNotify();
+  const { value, error, reload } = useBtLoad(getBtCleanup);
+  const [pending, setPending] = useState(false);
+  const refresh = () => { void reload(); };
+  const items = value === null ? [] : [
+    ...value.torrents.map((torrent) => ({ key: torrent.torrentId, name: torrent.name, detail: tr('Whole torrent', '整个种子'), size: torrent.size, dueAt: torrent.dueAt })),
+    ...value.files.map((file) => ({ key: file.fileId, name: file.path, detail: file.torrentName, size: file.size, dueAt: file.dueAt })),
+  ].sort((left, right) => left.dueAt.localeCompare(right.dueAt));
+  return (
+    <section className="space-y-4">
+      <div className="flex flex-wrap items-end justify-between gap-3">
+        <div>
+          <h2 className="text-lg font-semibold">{tr('Waiting for cleanup', '等待清理')}</h2>
+          <p className="text-sm text-muted">
+            {value === null
+              ? tr('Files every user removed from their drive.', '所有用户都已从网盘删除的文件。')
+              : tr(
+                `Files every user removed from their drive are deleted ${String(value.graceDays)} days later, unless someone adds the torrent again. A partly removed torrent stops seeding when its files are deleted.`,
+                `所有用户都已从网盘删除的文件会在 ${String(value.graceDays)} 天后删除，期间有人重新添加该种子则保留。部分文件被删除的种子会停止做种。`,
+              )}
+          </p>
+        </div>
+        <ConfirmDialog
+          cancelLabel={tr('Cancel', '取消')}
+          closeLabel={tr('Close', '关闭')}
+          confirmLabel={tr('Delete now', '立即删除')}
+          description={tr('Everything in this list is deleted from the server now, without waiting for the grace period. This cannot be undone.', '列表中的所有内容会立即从服务器删除，不再等待宽限期，且无法恢复。')}
+          errorDescription={tr('The cleanup could not run. Check that the downloader is reachable.', '清理未能执行，请检查下载器是否可连接。')}
+          errorTitle={tr('Cleanup failed', '清理失败')}
+          isPending={pending}
+          onConfirm={async () => {
+            setPending(true);
+            try {
+              const result = await runBtCleanup();
+              notify(tr(
+                `Removed ${String(result.removedTorrents)} torrents and ${String(result.purgedFiles)} files.`,
+                `已移除 ${String(result.removedTorrents)} 个种子和 ${String(result.purgedFiles)} 个文件。`,
+              ), { type: 'success' });
+              refresh();
+            } finally {
+              setPending(false);
+            }
+          }}
+          title={tr('Delete everything now?', '立即全部删除？')}
+          trigger={(
+            <Button isDisabled={items.length === 0} size="sm" variant="secondary">
+              <Trash2 aria-hidden="true" className="size-4" />{tr('Clean up now', '立即清理')}
+            </Button>
+          )}
+        />
+      </div>
+      {value === null ? (
+        error !== null && <PageError error={error} headingLevel={2} onRetry={refresh} />
+      ) : items.length === 0 ? (
+        <div className="rounded-lg border border-dashed border-border p-6 text-center text-sm text-muted">
+          {tr('Nothing is waiting for cleanup.', '没有等待清理的内容。')}
+        </div>
+      ) : (
+        <>
+          <p className="text-sm tabular-nums text-muted">{`${tr('Total', '合计')} ${formatBytes(value.totalBytes)}`}</p>
+          <ul aria-label={tr('Waiting for cleanup', '等待清理')} className="divide-y divide-border rounded-lg border border-border">
+            {items.map((item) => (
+              <li className="flex flex-wrap items-center justify-between gap-3 p-4" key={item.key}>
+                <div className="min-w-0">
+                  <p className="break-all text-sm">{item.name}</p>
+                  <p className="text-xs text-muted">{item.detail}</p>
+                </div>
+                <div className="text-right text-xs tabular-nums text-muted">
+                  <p>{formatBytes(item.size)}</p>
+                  <p>{`${tr('Deleted after', '删除时间')} ${new Date(item.dueAt).toLocaleString()}`}</p>
+                </div>
+              </li>
+            ))}
+          </ul>
+        </>
+      )}
+    </section>
   );
 }
 

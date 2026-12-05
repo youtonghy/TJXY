@@ -1,6 +1,7 @@
 import { Tabs } from '@heroui/react';
 import { Activity, FolderTree, HardDriveDownload, LayoutGrid, Settings2, UsersRound } from 'lucide-react';
-import { useState, type Key } from 'react';
+import type { Key } from 'react';
+import { Navigate, useNavigate, useParams, useSearchParams } from 'react-router-dom';
 
 import { useTranslate } from '../settings/i18n';
 import { PageHeader } from '../ui/PageHeader';
@@ -14,12 +15,20 @@ import { BtUsersPanel } from './BtUsersPanel';
 const tabs = ['overview', 'torrents', 'files', 'users', 'traffic', 'settings'] as const;
 type Tab = typeof tabs[number];
 
-/** Administrator console for the per-user BT space. */
+/**
+ * Administrator console for the per-user BT space. Each tab has its own URL
+ * (`/admin/bt/:tab`); `?user=` filters tasks and `?torrent=` opens a torrent's files.
+ */
 export function BtAdminPage() {
   const tr = useTranslate();
-  const [tab, setTab] = useState<Tab>('overview');
-  const [fileTorrentId, setFileTorrentId] = useState<string | null>(null);
-  const [userFilter, setUserFilter] = useState<string>('');
+  const { tab: tabParam } = useParams();
+  const [searchParams] = useSearchParams();
+  const navigate = useNavigate();
+  const tab = tabs.find((item) => item === tabParam);
+  if (tab === undefined) return <Navigate replace to="/admin/bt/overview" />;
+  const fileTorrentId = searchParams.get('torrent');
+  const userFilter = searchParams.get('user') ?? '';
+  const go = (next: Tab, query = '') => { void navigate(`/admin/bt/${next}${query}`); };
 
   const labels: Record<Tab, [string, typeof Activity]> = {
     overview: [tr('Overview', '概览'), LayoutGrid],
@@ -36,7 +45,7 @@ export function BtAdminPage() {
         description={tr('Torrents users add in the app, the files they share, quotas, speed limits and traffic.', '管理用户在前台添加的种子、共享文件、容量配额、限速和流量。')}
         title={tr('BT management', 'BT 管理')}
       />
-      <Tabs aria-label={tr('BT management', 'BT 管理')} className="gap-5" onSelectionChange={(key: Key) => { setTab(tabs.find((item) => item === key) ?? 'overview'); }} selectedKey={tab}>
+      <Tabs aria-label={tr('BT management', 'BT 管理')} className="gap-5" onSelectionChange={(key: Key) => { go(tabs.find((item) => item === key) ?? 'overview'); }} selectedKey={tab}>
         <Tabs.ListContainer className="w-full overflow-x-auto">
           <Tabs.List className="w-fit">
             {tabs.map((id) => {
@@ -54,11 +63,17 @@ export function BtAdminPage() {
           {tab === 'torrents' && (
             <BtTorrentsPanel
               initialUserId={userFilter}
-              onShowFiles={(id) => { setFileTorrentId(id); setTab('files'); }}
+              key={userFilter}
+              onShowFiles={(id) => { go('files', `?torrent=${encodeURIComponent(id)}`); }}
             />
           )}
-          {tab === 'files' && <BtFilesPanel initialTorrentId={fileTorrentId} onSelect={setFileTorrentId} />}
-          {tab === 'users' && <BtUsersPanel onShowTorrents={(userId) => { setUserFilter(userId); setTab('torrents'); }} />}
+          {tab === 'files' && (
+            <BtFilesPanel
+              initialTorrentId={fileTorrentId}
+              onSelect={(id) => { void navigate(`/admin/bt/files${id === '' ? '' : `?torrent=${encodeURIComponent(id)}`}`, { replace: true }); }}
+            />
+          )}
+          {tab === 'users' && <BtUsersPanel onShowTorrents={(userId) => { go('torrents', `?user=${encodeURIComponent(userId)}`); }} />}
           {tab === 'traffic' && <BtTrafficPanel />}
           {tab === 'settings' && <BtSettingsPanel />}
         </Tabs.Panel>

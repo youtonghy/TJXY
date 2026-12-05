@@ -38,16 +38,25 @@ const btDetail = {
   enabled: false,
   quotaOverride: null,
   maxActiveOverride: null,
+  trafficQuotaOverride: null,
   usedBytes: 0,
   active: 0,
   torrents: 0,
+  trafficUsedBytes: 0,
 };
 
 beforeEach(() => {
   btAccessMock.mockReset();
   btAccessMock.mockResolvedValue(btDetail);
   setBtAccessMock.mockReset();
-  setBtAccessMock.mockImplementation(async (userId, enabled, quotaOverride, maxActiveOverride) => Promise.resolve({ ...btDetail, userId, enabled, quotaOverride, maxActiveOverride }));
+  setBtAccessMock.mockImplementation(async (userId, enabled, limits) => Promise.resolve({
+    ...btDetail,
+    userId,
+    enabled,
+    quotaOverride: limits.quotaBytes,
+    maxActiveOverride: limits.maxActive,
+    trafficQuotaOverride: limits.trafficQuotaBytes,
+  }));
 });
 
 const record: UserRecord = {
@@ -190,9 +199,12 @@ it('grants BT download access from its own section', async () => {
   await user.click(toggle);
   await user.type(screen.getByRole('textbox', { name: 'Storage quota (GiB)' }), '1.5');
   await user.type(screen.getByRole('textbox', { name: 'Active downloads at once' }), '2');
+  await user.type(screen.getByRole('textbox', { name: 'Monthly traffic (GiB)' }), '100');
   await user.click(screen.getByRole('button', { name: 'Save BT access' }));
 
-  await waitFor(() => { expect(setBtAccessMock).toHaveBeenCalledWith('user/id', true, 1_610_612_736, 2); });
+  await waitFor(() => {
+    expect(setBtAccessMock).toHaveBeenCalledWith('user/id', true, { quotaBytes: 1_610_612_736, maxActive: 2, trafficQuotaBytes: 107_374_182_400 });
+  });
   expect(btAccessMock).toHaveBeenCalledWith('user/id');
 });
 

@@ -2,6 +2,15 @@ import { clientFetch } from '../api/clientApi';
 import {
   BtApiError,
   addBtTorrent,
+  createBtFolder,
+  deleteBtNodes,
+  getBtSpace,
+  getBtTraffic,
+  issueBtDownload,
+  listBtDrive,
+  retryBtTorrent,
+  updateBtNode,
+  withLive,
   getBtTorrentFiles,
   getBtQuota,
   issueBtStream,
@@ -26,11 +35,15 @@ const torrent = {
   Problem: null,
   Progress: 1,
   DownloadRate: 0,
+  UploadRate: 0,
+  CompletedBytes: 10,
   TotalSize: 10,
   CreatedAt: '2026-12-03T01:00:00Z',
   CompletedAt: '2026-12-03T02:00:00Z',
   Paused: false,
+  QuotaPaused: false,
   OverQuota: false,
+  Detached: false,
 };
 
 function json(status: number, body: unknown): Response {
@@ -109,10 +122,16 @@ it('returns an absolute ticket URL only for the requested file', async () => {
 
 it('reads the quota and saves positions in whole ticks', async () => {
   fetchMock
-    .mockResolvedValueOnce(json(200, { QuotaBytes: 100, MaxActive: null, UsedBytes: 40, Active: 1, Torrents: 2, Exempt: false }))
+    .mockResolvedValueOnce(json(200, {
+      QuotaBytes: 100, MaxActive: null, UsedBytes: 40, Active: 1, Torrents: 2,
+      TrafficQuotaBytes: 500, TrafficUsedBytes: 20, TrafficResetsOn: '2027-01-01', Exempt: false,
+    }))
     .mockResolvedValueOnce(json(200, { PositionTicks: 0, DurationTicks: 100, Played: true, UpdatedAt: '2026-12-03T03:00:00Z' }));
 
-  await expect(getBtQuota()).resolves.toEqual({ quotaBytes: 100, maxActive: null, usedBytes: 40, active: 1, torrents: 2, exempt: false });
+  await expect(getBtQuota()).resolves.toEqual({
+    quotaBytes: 100, maxActive: null, usedBytes: 40, active: 1, torrents: 2,
+    trafficQuotaBytes: 500, trafficUsedBytes: 20, trafficResetsOn: '2027-01-01', exempt: false,
+  });
   await expect(saveBtPosition(FILE_ID, 96.4, 100)).resolves.toEqual({ positionTicks: 0, durationTicks: 100, played: true });
   expect(fetchMock).toHaveBeenLastCalledWith(`/Bt/Files/${FILE_ID}/Position`, {
     method: 'PUT',
@@ -125,4 +144,89 @@ it('removes by id and validates ids locally', async () => {
   await removeBtTorrent(TORRENT_ID);
   expect(fetchMock).toHaveBeenCalledWith(`/Bt/Torrents/${TORRENT_ID}`, { method: 'DELETE' });
   await expect(removeBtTorrent('../x')).rejects.toMatchObject({ status: 400 });
+});
+
+it('lists drive folders with their path and linked files', async () => {
+  const folderId = '018f17ac-4e99-7ec5-b4fd-8f15ca9f4f13';
+  fetchMock.mockResolvedValueOnce(json(200, {
+    Folder: { Id: folderId, Name: 'Some Show' },
+    Path: [],
+    Items: [{
+      Id: '018f17ac-4e99-7ec5-b4fd-8f15ca9f4f14', ParentId: folderId, Name: 'Pilot.mp4', Kind: 'File', Size: 10,
+      ChildCount: 0, UpdatedAt: '2026-12-03T03:00:00Z',
+      File: {
+        FileId: FILE_ID, TorrentId: TORRENT_ID, TorrentName: 'Some Show', TorrentState: 'Completed', MediaKind: 'Video',
+        Completed: 10, Available: 10, Playable: true, Downloadable: true, Position: null,
+      },
+    }],
+  }));
+  await expect(listBtDrive(folderId)).resolves.toMatchObject({
+    folder: { id: folderId, name: 'Some Show' },
+    items: [{ name: 'Pilot.mp4', kind: 'File', file: { fileId: FILE_ID, downloadable: true } }],
+  });
+  expect(fetchMock).toHaveBeenCalledWith(`/Bt/Drive/Nodes?ParentId=${folderId}`, {});
+  await expect(listBtDrive('../x')).rejects.toMatchObject({ status: 400 });
+});
+
+it('edits the drive with validated names and explicit top-level moves', async () => {
+  const nodeId = '018f17ac-4e99-7ec5-b4fd-8f15ca9f4f15';
+  fetchMock
+    .mockResolvedValueOnce(json(201, { Id: nodeId, Name: 'Movies' }))
+    .mockResolvedValueOnce(json(200, { Id: nodeId, Name: 'Films' }))
+    .mockResolvedValueOnce(json(200, { Deleted: 3 }))
+    .mockResolvedValueOnce(json(409, { Code: 'NameTaken' }));
+
+  await expect(createBtFolder(null, ' Movies ')).resolves.toEqual({ id: nodeId, name: 'Movies' });
+  expect(fetchMock).toHaveBeenLastCalledWith('/Bt/Drive/Folders', { method: 'POST', body: JSON.stringify({ ParentId: null, Name: 'Movies' }) });
+  await updateBtNode(nodeId, { name: 'Films', parentId: null });
+  expect(fetchMock).toHaveBeenLastCalledWith(`/Bt/Drive/Nodes/${nodeId}`, { method: 'PATCH', body: JSON.stringify({ Name: 'Films', ParentId: null }) });
+  await expect(deleteBtNodes([nodeId])).resolves.toBe(3);
+  await expect(createBtFolder(null, 'Movies')).rejects.toMatchObject({ code: 'NameTaken' });
+  for (const bad of ['', 'a/b', 'a\\b', '..', 'x'.repeat(256)]) {
+    await expect(createBtFolder(null, bad)).rejects.toMatchObject({ code: 'InvalidName' });
+  }
+  expect(fetchMock).toHaveBeenCalledTimes(4);
+});
+
+it('returns download URLs only for the requested file', async () => {
+  fetchMock
+    .mockResolvedValueOnce(json(200, { DownloadUrl: `/Bt/Files/${FILE_ID}/Download?PlaybackTicket=t`, ExpiresAt: '2026-12-03T08:00:00Z' }))
+    .mockResolvedValueOnce(json(200, { DownloadUrl: 'https://evil.example/x', ExpiresAt: '2026-12-03T08:00:00Z' }));
+  await expect(issueBtDownload(FILE_ID)).resolves.toBe(`${window.location.origin}/Bt/Files/${FILE_ID}/Download?PlaybackTicket=t`);
+  await expect(issueBtDownload(FILE_ID)).rejects.toMatchObject({ kind: 'invalid-response' });
+});
+
+it('reads own traffic and space, and retries tasks', async () => {
+  fetchMock
+    .mockResolvedValueOnce(json(200, {
+      Days: [{ Day: '2026-12-03', DownloadedBytes: 5, UploadedBytes: 1, StreamBytes: 2 }],
+      MonthUsedBytes: 7, QuotaBytes: null, MonthStartsOn: '2026-12-01', ResetsOn: '2027-01-01', Exempt: false,
+    }))
+    .mockResolvedValueOnce(json(200, {
+      UsedBytes: 10, QuotaBytes: 100, Exempt: false,
+      Kinds: [{ MediaKind: 'Video', Bytes: 10, Files: 1 }],
+      Torrents: [{ TorrentId: TORRENT_ID, Name: 'Some Show', State: 'Completed', Bytes: 10, Files: 1 }],
+    }))
+    .mockResolvedValueOnce(json(200, { ...torrent, State: 'Downloading' }));
+
+  await expect(getBtTraffic(1000)).resolves.toMatchObject({ monthUsedBytes: 7, days: [{ day: '2026-12-03', streamBytes: 2 }] });
+  expect(fetchMock).toHaveBeenNthCalledWith(1, '/Bt/Traffic?Days=365', {});
+  await expect(getBtSpace()).resolves.toMatchObject({ usedBytes: 10, kinds: [{ mediaKind: 'Video' }], torrents: [{ name: 'Some Show' }] });
+  await expect(retryBtTorrent(TORRENT_ID)).resolves.toMatchObject({ state: 'Downloading' });
+  expect(fetchMock).toHaveBeenLastCalledWith(`/Bt/Torrents/${TORRENT_ID}/Retry`, { method: 'POST' });
+});
+
+it('applies live progress over the listed task', () => {
+  const listed = {
+    id: TORRENT_ID, name: 'Some Show', state: 'Downloading' as const, problem: null, progress: 0.1, downloadRate: 0, uploadRate: 0,
+    completedBytes: 1, totalSize: 10, createdAt: '2026-12-03T01:00:00Z', completedAt: null, paused: false, quotaPaused: false,
+    overQuota: false, detached: false,
+  };
+  const live = {
+    id: TORRENT_ID, name: 'Some Show', state: 'Downloading', progress: 0.5, downloadRate: 2048, uploadRate: 3,
+    completedBytes: 5, totalSize: 10, paused: false, quotaPaused: true, problem: null, owners: null,
+  };
+  expect(withLive(listed, live)).toMatchObject({ progress: 0.5, downloadRate: 2048, completedBytes: 5, quotaPaused: true });
+  expect(withLive(listed, { ...live, state: 'Bogus' })).toBe(listed);
+  expect(withLive(listed, undefined)).toBe(listed);
 });

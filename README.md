@@ -247,9 +247,9 @@ deletes downloaded files, and seeding is left to the downloader.
 
 #### Personal BT Downloads
 
-Users can also add torrents in the app under **BT downloads** and watch the
-files there. This space is separate from the media libraries: its content is
-never scanned, matched, or shown on the home page, in search, or in rankings.
+Each user can have a private **Cloud drive** in the app, filled by torrents they
+add. This space is separate from the media libraries: its content is never
+scanned, matched, or shown on the home page, in search, or in rankings.
 
 - Set it up under **Operations → BT management → Settings**: pick a downloader
   and an existing folder on the TJXY host that neither contains nor sits inside
@@ -257,17 +257,45 @@ never scanned, matched, or shown on the home page, in search, or in rankings.
 - Administrators can always use it; enable other users on their edit page
   (**BT downloads**) or under **BT management → Users**. Turning it off keeps
   their torrents.
-- Each torrent is saved once in `<folder>/<info-hash>/`. When several users add
-  the same torrent it is downloaded once and shared; ownership is kept only in
-  the database, so users never see each other's lists.
-- When the last owner removes a torrent, TJXY asks the downloader to remove it
-  **and delete its files**. Administrators can remove a torrent for everyone or
-  for a single owner.
-- Quotas: a default storage quota and number of downloads at once, with
-  per-user overrides. Every torrent counts its full size against each owner,
-  even when shared. Administrators are not limited. A `.torrent` file that does
-  not fit is rejected; a magnet link is rejected only when the user is already
-  at the quota, and is paused once its size is known if it does not fit.
+- The drive has four pages: **Files**, **Downloads**, **Traffic** and **Space**.
+  A status strip above them shows the current download speed, space used and
+  this month's traffic. Download speed, progress and remaining time update
+  live (once a second by default) and fall back to polling when the live
+  stream is unavailable.
+- Each torrent is always downloaded whole and saved once in
+  `<folder>/<info-hash>/`. When several users add the same torrent it is
+  downloaded once and shared; users never see each other's drives.
+- **Files** are links, not copies. Creating folders, renaming, moving and
+  deleting only change the user's own links in the database; the downloaded
+  files on disk and in the downloader are never renamed or moved. Finished
+  files can be downloaded directly (with resume support) under their drive
+  name.
+- Deleting a link frees the user's space at once. A file on disk is removed
+  only when nobody links to it any more and a grace period has passed
+  (default 7 days, `0` removes it at the next hourly cleanup). Adding the same
+  torrent again within the grace period restores it without downloading.
+  When every file of a torrent is unused, TJXY asks the downloader to remove
+  the torrent and its data. When only some files are unused, TJXY waits until
+  the torrent has finished, removes it from the downloader but keeps its data
+  (it stops seeding), then deletes just those files. **BT management → Files**
+  lists what is waiting and can clean it up now; removing a torrent for
+  everyone still takes effect immediately.
+- Quotas: a default storage quota, number of downloads at once and monthly
+  traffic quota, each with per-user overrides. Every file a user keeps counts
+  its full size against them, even when shared. Administrators are not
+  limited. A `.torrent` file that does not fit is rejected; a magnet link is
+  rejected only when the user is already at the quota, and is paused once its
+  size is known if it does not fit.
+- Monthly traffic is the data downloaded for the user's torrents (shared
+  downloads are split between owners) plus what they play or download from
+  the drive, counted per UTC calendar month. Uploads are shown but not
+  counted. Once the quota is used up, new downloads are refused and the
+  user's running downloads pause (a shared torrent pauses only when all its
+  owners are over); they resume next month or when the quota is raised.
+  Files already downloaded stay available. A pause set by an administrator
+  is never lifted by this.
+- Users can retry a failed or missing download. Otherwise pause, resume and
+  speed limits are for administrators only.
 - Files can be played while the torrent downloads. TJXY asks the downloader to
   fetch pieces in order (qBittorrent, and Transmission 4.1 or later) and serves
   only the part already downloaded; a request past it waits up to 10 seconds,
@@ -278,11 +306,13 @@ never scanned, matched, or shown on the home page, in search, or in rankings.
   symbolic links.
 - The app remembers where each user stopped in each file and resumes there;
   watching 95% or more marks the file as watched.
-- **BT management** also shows an overview, every task with pause, resume and
-  speed limits (and defaults for new torrents), per-file progress, and daily
-  download, upload and per-user streaming traffic (kept 400 days). It lists
-  hash folders that no torrent refers to and can delete them, which needs
-  write access to the BT folder; TJXY otherwise only reads it.
+- **BT management** (`/admin/bt/<tab>`, linkable) also shows a live overview,
+  every task with pause, resume and speed limits (and defaults for new
+  torrents), per-file progress, and daily download, upload and per-user
+  traffic (kept 400 days). Settings include the live update interval (1 to 5
+  seconds) and the cleanup grace period (0 to 365 days). It lists hash
+  folders that no torrent refers to and can delete them; this and the
+  cleanup above need write access to the BT folder.
 - A torrent already being downloaded into a library is rejected here, because a
   downloader keeps one save folder per torrent.
 

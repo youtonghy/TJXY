@@ -18,9 +18,15 @@ export function btErrorMessage(error: unknown, tr: Translate): string {
       case 'AuthenticationFailed':
       case 'Unreachable': return tr('The downloader cannot be reached right now.', '暂时无法连接下载器。');
       case 'FileUnavailable': return tr('The file is not available on the server.', '服务器上找不到该文件。');
-      case 'NotFound': return tr('This torrent is no longer in your list.', '该种子已不在你的列表中。');
+      case 'NotFound': return tr('This item is no longer in your drive.', '该项目已不在你的网盘中。');
       case 'QuotaExceeded': return tr('This torrent does not fit in your storage quota. Remove some torrents first.', '该种子超出你的容量配额，请先移除一些种子。');
       case 'TooManyActive': return tr('You have reached the number of downloads allowed at once. Wait for one to finish.', '同时下载的种子数已达上限，请等待其他下载完成。');
+      case 'TrafficExceeded': return tr('You used up this month\'s download traffic. New downloads start again next month or when an administrator raises your quota.', '本月下载流量已用完。下月或管理员调高配额后才能开始新的下载。');
+      case 'NotRetryable': return tr('Only failed tasks can be retried.', '只有失败的任务可以重试。');
+      case 'NotComplete': return tr('This file has not finished downloading yet.', '该文件还没下载完。');
+      case 'NameTaken': return tr('This folder already has an item with that name.', '该文件夹中已有同名项目。');
+      case 'InvalidName': return tr('Names cannot be empty or contain slashes.', '名称不能为空，也不能包含斜杠。');
+      case 'InvalidInput': return tr('This change is not possible. A folder cannot be moved into itself.', '无法这样修改。文件夹不能移动到自身内部。');
       case 'NotYetAvailable': return tr('This part has not been downloaded yet. Try again in a moment.', '这一部分还没下载好，请稍后再试。');
       default: break;
     }

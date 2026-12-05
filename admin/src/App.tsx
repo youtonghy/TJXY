@@ -139,7 +139,8 @@ function ApplicationRoutes() {
                 <Route element={<ClientReleasesPage />} path="/client-releases" />
                 <Route element={<TasksPage />} path="/tasks" />
                 <Route element={<DownloadsPage />} path="/downloads" />
-                <Route element={<BtAdminPage />} path="/bt" />
+                <Route element={<Navigate replace to="/admin/bt/overview" />} path="/bt" />
+                <Route element={<BtAdminPage />} path="/bt/:tab" />
                 <Route element={<LogsPage />} path="/logs" />
                 <Route element={<LibrariesPage />} path="/libraries" />
                 <Route element={<LibraryEditPage />} path="/libraries/:id" />

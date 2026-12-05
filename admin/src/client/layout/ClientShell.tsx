@@ -18,7 +18,7 @@ const navigationItems = [
   { id: 'search', to: '/app/search', label: 'Search', chineseLabel: '搜索', icon: Search },
   { id: 'rankings', to: '/app/rankings', label: 'Rankings', chineseLabel: '排行榜', icon: Trophy },
   { id: 'ai', to: '/app/ai', label: 'AI assistant', chineseLabel: 'AI 助手', icon: Sparkles },
-  { id: 'bt', to: '/app/bt', label: 'BT downloads', chineseLabel: 'BT 下载', icon: HardDriveDownload },
+  { id: 'bt', to: '/app/bt', label: 'Cloud drive', chineseLabel: '网盘', icon: HardDriveDownload },
 ] as const;
 
 export function ClientShell({ children }: { children: ReactNode }) {

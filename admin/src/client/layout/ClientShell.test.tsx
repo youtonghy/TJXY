@@ -93,19 +93,19 @@ it('hides the AI assistant destination when no model is configured', async () =>
   expect(screen.queryByRole('link', { name: 'AI assistant' })).not.toBeInTheDocument();
 });
 
-it('shows BT downloads only to users with BT access', async () => {
+it('shows the cloud drive only to users with BT access', async () => {
   getBtStatusMock.mockResolvedValue({ enabled: true, configured: true });
   renderShell('/app/');
 
-  expect(await screen.findByRole('link', { name: 'BT downloads' })).toHaveAttribute('href', '/app/bt');
+  expect(await screen.findByRole('link', { name: 'Cloud drive' })).toHaveAttribute('href', '/app/bt');
 });
 
-it('hides BT downloads without access', async () => {
+it('hides the cloud drive without access', async () => {
   renderShell('/app/');
 
   expect(await screen.findByRole('link', { name: 'Rankings' })).toBeVisible();
   await waitFor(() => { expect(getBtStatusMock).toHaveBeenCalled(); });
-  expect(screen.queryByRole('link', { name: 'BT downloads' })).not.toBeInTheDocument();
+  expect(screen.queryByRole('link', { name: 'Cloud drive' })).not.toBeInTheDocument();
 });
 
 it('uses the shared system mark for the home brand link', async () => {

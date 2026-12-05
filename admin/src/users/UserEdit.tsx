@@ -37,6 +37,7 @@ import {
 } from 'react';
 
 import type { UserRecord } from '../api/types';
+import { useTranslate } from '../settings/i18n';
 import { getBtUser, saveBtUser, type BtUserDetail } from '../bt/btAdminApi';
 import { formatBytes, GIB, parseCountText, parseUnitText, toUnitText } from '../bt/btFormat';
 import { AsyncContent } from '../ui/AsyncContent';
@@ -228,8 +229,10 @@ export function BtAccessPanel({ record }: { record: UserRecord }) {
   const [enabled, setEnabled] = useState(false);
   const [quota, setQuota] = useState('');
   const [maxActive, setMaxActive] = useState('');
+  const [traffic, setTraffic] = useState('');
   const [loadFailed, setLoadFailed] = useState(false);
   const notify = useNotify();
+  const tr = useTranslate();
   const [state, run] = useSectionCommand();
   const isAdministrator = record.Policy.IsAdministrator;
 
@@ -242,6 +245,7 @@ export function BtAccessPanel({ record }: { record: UserRecord }) {
         setEnabled(value.enabled);
         setQuota(toUnitText(value.quotaOverride, GIB));
         setMaxActive(value.maxActiveOverride === null ? '' : String(value.maxActiveOverride));
+        setTraffic(toUnitText(value.trafficQuotaOverride, GIB));
       })
       .catch(() => { if (active) setLoadFailed(true); });
     return () => { active = false; };
@@ -249,51 +253,60 @@ export function BtAccessPanel({ record }: { record: UserRecord }) {
 
   const quotaBytes = parseUnitText(quota, GIB);
   const maxActiveCount = parseCountText(maxActive);
-  const invalid = quotaBytes === undefined || maxActiveCount === undefined;
+  const trafficQuotaBytes = parseUnitText(traffic, GIB);
+  const invalid = quotaBytes === undefined || maxActiveCount === undefined || trafficQuotaBytes === undefined;
 
   const submit = (event: SyntheticEvent<HTMLFormElement, SubmitEvent>) => {
     event.preventDefault();
-    if (detail === undefined || invalid) return;
+    if (detail === undefined || quotaBytes === undefined || maxActiveCount === undefined || trafficQuotaBytes === undefined) return;
     void run(async () => {
-      setDetail(await saveBtUser(record.id, enabled, quotaBytes, maxActiveCount));
-      notify('BT download access updated.', { type: 'success' });
+      setDetail(await saveBtUser(record.id, enabled, { quotaBytes, maxActive: maxActiveCount, trafficQuotaBytes }));
+      notify(tr('BT download access updated.', 'BT 下载权限已更新。'), { type: 'success' });
     });
   };
 
   return (
     <CommandSection
       description={isAdministrator
-        ? 'Administrators can always use BT downloads and have no quota.'
-        : 'Let this user add torrents and watch them in their own BT download space. Turning it off keeps their torrents.'}
+        ? tr('Administrators can always use BT downloads and have no quota.', '管理员始终可以使用 BT 下载，且不受配额限制。')
+        : tr('Let this user add torrents and keep their files in their own cloud drive. Turning it off keeps their files.', '允许该用户添加种子，并在自己的网盘中保存文件。关闭后会保留其文件。')}
       icon={<HardDriveDownload aria-hidden="true" className="size-4" />}
-      title="BT downloads"
+      title={tr('BT downloads', 'BT 下载')}
     >
       <form className="max-w-lg space-y-4" noValidate onSubmit={submit}>
         {loadFailed ? (
-          <CommandError error={new Error('BT access could not be loaded.')} />
+          <CommandError error={new Error(tr('BT access could not be loaded.', '无法加载 BT 权限。'))} />
         ) : (
           <>
             <PolicySwitch
               isDisabled={state.pending || detail === undefined}
               isSelected={enabled}
-              label="Allow BT downloads"
+              label={tr('Allow BT downloads', '允许 BT 下载')}
               onChange={setEnabled}
             />
             <div className="grid gap-4 sm:grid-cols-2">
               <TextField fullWidth isInvalid={quotaBytes === undefined} name="bt-quota">
-                <Label>Storage quota (GiB)</Label>
-                <Input disabled={state.pending || detail === undefined} inputMode="decimal" onChange={(event) => { setQuota(event.currentTarget.value); }} placeholder="Default" value={quota} />
-                <FieldError>Enter a number of GiB, or leave blank for the default.</FieldError>
+                <Label>{tr('Storage quota (GiB)', '空间配额（GiB）')}</Label>
+                <Input disabled={state.pending || detail === undefined} inputMode="decimal" onChange={(event) => { setQuota(event.currentTarget.value); }} placeholder={tr('Default', '默认')} value={quota} />
+                <FieldError>{tr('Enter a number of GiB, or leave blank for the default.', '请输入 GiB 数，或留空使用默认值。')}</FieldError>
               </TextField>
               <TextField fullWidth isInvalid={maxActiveCount === undefined} name="bt-max-active">
-                <Label>Active downloads at once</Label>
-                <Input disabled={state.pending || detail === undefined} inputMode="numeric" onChange={(event) => { setMaxActive(event.currentTarget.value); }} placeholder="Default" value={maxActive} />
-                <FieldError>Enter a whole number, or leave blank for the default.</FieldError>
+                <Label>{tr('Active downloads at once', '同时下载数')}</Label>
+                <Input disabled={state.pending || detail === undefined} inputMode="numeric" onChange={(event) => { setMaxActive(event.currentTarget.value); }} placeholder={tr('Default', '默认')} value={maxActive} />
+                <FieldError>{tr('Enter a whole number, or leave blank for the default.', '请输入整数，或留空使用默认值。')}</FieldError>
+              </TextField>
+              <TextField fullWidth isInvalid={trafficQuotaBytes === undefined} name="bt-traffic">
+                <Label>{tr('Monthly traffic (GiB)', '每月流量（GiB）')}</Label>
+                <Input disabled={state.pending || detail === undefined} inputMode="decimal" onChange={(event) => { setTraffic(event.currentTarget.value); }} placeholder={tr('Default', '默认')} value={traffic} />
+                <FieldError>{tr('Enter a number of GiB, or leave blank for the default.', '请输入 GiB 数，或留空使用默认值。')}</FieldError>
               </TextField>
             </div>
             {detail !== undefined && (
               <p className="text-sm text-muted">
-                {`Using ${formatBytes(detail.usedBytes)} in ${String(detail.torrents)} torrents, ${String(detail.active)} downloading. Blank fields use the defaults from BT management.`}
+                {tr(
+                  `Using ${formatBytes(detail.usedBytes)} in ${String(detail.torrents)} torrents, ${String(detail.active)} downloading, ${formatBytes(detail.trafficUsedBytes)} traffic this month. Blank fields use the defaults from BT management.`,
+                  `已用 ${formatBytes(detail.usedBytes)}，共 ${String(detail.torrents)} 个种子，${String(detail.active)} 个下载中，本月流量 ${formatBytes(detail.trafficUsedBytes)}。留空则使用 BT 管理中的默认值。`,
+                )}
               </p>
             )}
           </>
@@ -301,7 +314,7 @@ export function BtAccessPanel({ record }: { record: UserRecord }) {
         <CommandError error={state.error} />
         <Button aria-busy={state.pending} isDisabled={state.pending || detail === undefined || invalid} type="submit">
           <Save aria-hidden="true" className="size-4" />
-          <span className="inline-flex min-h-5 items-center">Save BT access</span>
+          <span className="inline-flex min-h-5 items-center">{tr('Save BT access', '保存 BT 权限')}</span>
         </Button>
       </form>
     </CommandSection>

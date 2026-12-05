@@ -1,5 +1,7 @@
-import { ApiError, apiRequest } from '../api/httpClient';
+import { ApiError, apiRequest, mediaBrowserTokenHeader } from '../api/httpClient';
+import { desktopAwareFetch, getApiBaseUrl, isDesktopShell, resolveApiUrl } from '../client/api/apiBase';
 import { invalidResponse, isRecord, validDate, validText, validUuid } from '../api/responseValidation';
+import type { BtLiveTorrent } from './btLive';
 
 const BASE = '/Admin/Bt';
 const HASH = /^[0-9a-f]{40}$/;
@@ -14,6 +16,15 @@ export interface BtDefaults {
   /** Speed limits for new torrents in bytes per second; `null` is unlimited. */
   downloadLimit: number | null;
   uploadLimit: number | null;
+  /** Monthly traffic quota per user in bytes; `null` is unlimited. */
+  trafficQuotaBytes: number | null;
+}
+
+export interface BtPolicy {
+  /** Seconds between live progress updates, 1 to 5. */
+  liveIntervalSeconds: number;
+  /** Days files nobody links to are kept before they are deleted, 0 to 365. */
+  cleanupGraceDays: number;
 }
 
 export interface BtSpaceSettings {
@@ -21,6 +32,7 @@ export interface BtSpaceSettings {
   rootPath: string;
   revision: number;
   defaults: BtDefaults;
+  policy: BtPolicy;
 }
 
 export interface BtSpaceSettingsEnvelope {
@@ -48,7 +60,11 @@ export interface BtSpaceTorrent {
   uploadedBytes: number;
   ratio: number | null;
   paused: boolean;
+  /** Paused because every owner used up this month's traffic. */
+  quotaPaused: boolean;
   overQuota: boolean;
+  /** No longer seeding because files nobody links to were deleted. */
+  detached: boolean;
   sequential: boolean;
   downloadLimit: number | null;
   uploadLimit: number | null;
@@ -89,6 +105,9 @@ export interface BtUserTraffic {
   userId: string;
   username: string | null;
   streamBytes: number;
+  /** The user's share of what their downloads fetched. */
+  downloadedBytes: number;
+  uploadedBytes: number;
 }
 
 export interface BtTraffic {
@@ -103,6 +122,34 @@ export interface BtOverview {
   uploadRate: number;
   disk: { availableBytes: number; totalBytes: number } | null;
   traffic: BtTraffic;
+  /** Bytes released by every user and waiting for the cleanup. */
+  pendingCleanupBytes: number;
+}
+
+export interface BtCleanupTorrent {
+  torrentId: string;
+  name: string;
+  infoHash: string;
+  size: number;
+  releasedAt: string;
+  dueAt: string;
+}
+
+export interface BtCleanupFile {
+  fileId: string;
+  torrentId: string;
+  torrentName: string;
+  path: string;
+  size: number;
+  unreferencedAt: string;
+  dueAt: string;
+}
+
+export interface BtCleanupReport {
+  graceDays: number;
+  totalBytes: number;
+  torrents: BtCleanupTorrent[];
+  files: BtCleanupFile[];
 }
 
 export interface BtUserSummary {
@@ -115,6 +162,10 @@ export interface BtUserSummary {
   maxActiveOverride: number | null;
   effectiveQuotaBytes: number | null;
   effectiveMaxActive: number | null;
+  trafficQuotaOverride: number | null;
+  effectiveTrafficQuotaBytes: number | null;
+  /** Traffic counted against the quota this month. */
+  trafficUsedBytes: number;
   usedBytes: number;
   active: number;
   torrents: number;
@@ -126,9 +177,18 @@ export interface BtUserDetail {
   enabled: boolean;
   quotaOverride: number | null;
   maxActiveOverride: number | null;
+  trafficQuotaOverride: number | null;
   usedBytes: number;
   active: number;
   torrents: number;
+  trafficUsedBytes: number;
+}
+
+/** A user's own limits; `null` fields use the defaults. */
+export interface BtUserLimits {
+  quotaBytes: number | null;
+  maxActive: number | null;
+  trafficQuotaBytes: number | null;
 }
 
 export interface BtTorrentFilter {
@@ -156,6 +216,7 @@ export async function saveBtSpaceSettings(
   clientId: string,
   rootPath: string,
   defaults: BtDefaults,
+  policy: BtPolicy,
   revision: number | null,
 ): Promise<BtSpaceSettings> {
   if (!validUuid(clientId)) throw new ApiError(400, 'validation', 'Choose a downloader.');
@@ -170,6 +231,9 @@ export async function saveBtSpaceSettings(
       DefaultMaxActive: defaults.maxActive,
       DefaultDownloadLimit: defaults.downloadLimit,
       DefaultUploadLimit: defaults.uploadLimit,
+      DefaultTrafficQuotaBytes: defaults.trafficQuotaBytes,
+      LiveIntervalSeconds: policy.liveIntervalSeconds,
+      CleanupGraceDays: policy.cleanupGraceDays,
       ...(revision === null ? {} : { Revision: revision }),
     }),
   }));
@@ -182,7 +246,8 @@ export async function getBtOverview(signal?: AbortSignal): Promise<BtOverview> {
     || !isCount(value.TotalSize)
     || !isCount(value.DownloadRate)
     || !isCount(value.UploadRate)
-    || !(value.Disk === null || (isRecord(value.Disk) && isCount(value.Disk.AvailableBytes) && isCount(value.Disk.TotalBytes)))) {
+    || !(value.Disk === null || (isRecord(value.Disk) && isCount(value.Disk.AvailableBytes) && isCount(value.Disk.TotalBytes)))
+    || !isCount(value.PendingCleanupBytes)) {
     throw invalidResponse('BT overview');
   }
   const stateCounts: Partial<Record<BtState, number>> = {};
@@ -200,7 +265,90 @@ export async function getBtOverview(signal?: AbortSignal): Promise<BtOverview> {
     uploadRate: value.UploadRate,
     disk: value.Disk === null ? null : { availableBytes: value.Disk.AvailableBytes as number, totalBytes: value.Disk.TotalBytes as number },
     traffic: toTraffic(value.Traffic),
+    pendingCleanupBytes: value.PendingCleanupBytes,
   };
+}
+
+export async function getBtCleanup(signal?: AbortSignal): Promise<BtCleanupReport> {
+  const value = await apiRequest<unknown>(`${BASE}/Cleanup`, init(signal));
+  if (!isRecord(value)
+    || !isCount(value.GraceDays)
+    || !isCount(value.TotalBytes)
+    || !Array.isArray(value.Torrents)
+    || !Array.isArray(value.Files)) {
+    throw invalidResponse('BT cleanup');
+  }
+  return {
+    graceDays: value.GraceDays,
+    totalBytes: value.TotalBytes,
+    torrents: value.Torrents.map((item: unknown) => {
+      if (!isRecord(item)
+        || !validUuid(item.TorrentId)
+        || !validText(item.Name, 512)
+        || typeof item.InfoHash !== 'string' || !HASH.test(item.InfoHash)
+        || !isCount(item.Size)
+        || !validDate(item.ReleasedAt)
+        || !validDate(item.DueAt)) {
+        throw invalidResponse('BT cleanup torrent');
+      }
+      return { torrentId: item.TorrentId, name: item.Name, infoHash: item.InfoHash, size: item.Size, releasedAt: item.ReleasedAt, dueAt: item.DueAt };
+    }),
+    files: value.Files.map((item: unknown) => {
+      if (!isRecord(item)
+        || !validUuid(item.FileId)
+        || !validUuid(item.TorrentId)
+        || !validText(item.TorrentName, 512)
+        || !validText(item.Path, 2048)
+        || !isCount(item.Size)
+        || !validDate(item.UnreferencedAt)
+        || !validDate(item.DueAt)) {
+        throw invalidResponse('BT cleanup file');
+      }
+      return {
+        fileId: item.FileId,
+        torrentId: item.TorrentId,
+        torrentName: item.TorrentName,
+        path: item.Path,
+        size: item.Size,
+        unreferencedAt: item.UnreferencedAt,
+        dueAt: item.DueAt,
+      };
+    }),
+  };
+}
+
+/** Deletes everything waiting for the cleanup now, ignoring the grace period. */
+export async function runBtCleanup(): Promise<{ removedTorrents: number; purgedFiles: number }> {
+  const value = await apiRequest<unknown>(`${BASE}/Cleanup/Run`, { method: 'POST' });
+  if (!isRecord(value) || !isCount(value.RemovedTorrents) || !isCount(value.PurgedFiles)) throw invalidResponse('BT cleanup run');
+  return { removedTorrents: value.RemovedTorrents, purgedFiles: value.PurgedFiles };
+}
+
+/** Applies a live update to a torrent from the list. */
+export function withAdminLive(torrent: BtSpaceTorrent, live: BtLiveTorrent | undefined): BtSpaceTorrent {
+  if (live === undefined || !btStates.includes(live.state as BtState)) return torrent;
+  return {
+    ...torrent,
+    state: live.state as BtState,
+    progress: live.progress,
+    downloadRate: live.downloadRate,
+    uploadRate: live.uploadRate,
+    totalSize: live.totalSize,
+    paused: live.paused,
+    quotaPaused: live.quotaPaused,
+    problem: live.problem,
+  };
+}
+
+/** Opens the live progress stream of every torrent. */
+export async function openBtAdminEvents(signal: AbortSignal): Promise<Response> {
+  const origin = getApiBaseUrl() || (isDesktopShell() ? '' : window.location.origin);
+  if (!origin) throw new ApiError(0, 'network', 'The server could not be reached.');
+  return desktopAwareFetch(resolveApiUrl(`${BASE}/Events`, origin), {
+    credentials: 'include',
+    headers: { Accept: 'text/event-stream', Authorization: mediaBrowserTokenHeader() },
+    signal,
+  });
 }
 
 export async function listBtSpaceTorrents(filter: BtTorrentFilter = {}, signal?: AbortSignal): Promise<BtSpaceTorrent[]> {
@@ -284,6 +432,9 @@ export async function listBtUsers(signal?: AbortSignal): Promise<BtUserSummary[]
       || !isOptionalCount(item.MaxActiveOverride)
       || !isOptionalCount(item.EffectiveQuotaBytes)
       || !isOptionalCount(item.EffectiveMaxActive)
+      || !isOptionalCount(item.TrafficQuotaOverride)
+      || !isOptionalCount(item.EffectiveTrafficQuotaBytes)
+      || !isCount(item.TrafficUsedBytes)
       || !isCount(item.UsedBytes)
       || !isCount(item.Active)
       || !isCount(item.Torrents)
@@ -300,6 +451,9 @@ export async function listBtUsers(signal?: AbortSignal): Promise<BtUserSummary[]
       maxActiveOverride: item.MaxActiveOverride,
       effectiveQuotaBytes: item.EffectiveQuotaBytes,
       effectiveMaxActive: item.EffectiveMaxActive,
+      trafficQuotaOverride: item.TrafficQuotaOverride,
+      effectiveTrafficQuotaBytes: item.EffectiveTrafficQuotaBytes,
+      trafficUsedBytes: item.TrafficUsedBytes,
       usedBytes: item.UsedBytes,
       active: item.Active,
       torrents: item.Torrents,
@@ -315,12 +469,16 @@ export async function getBtUser(userId: string, signal?: AbortSignal): Promise<B
 export async function saveBtUser(
   userId: string,
   enabled: boolean,
-  quotaBytes: number | null,
-  maxActive: number | null,
+  limits: BtUserLimits,
 ): Promise<BtUserDetail> {
   return toUserDetail(await apiRequest<unknown>(`${BASE}/Users/${requireUuid(userId)}`, {
     method: 'PUT',
-    body: JSON.stringify({ Enabled: enabled, QuotaBytes: quotaBytes, MaxActive: maxActive }),
+    body: JSON.stringify({
+      Enabled: enabled,
+      QuotaBytes: limits.quotaBytes,
+      MaxActive: limits.maxActive,
+      TrafficQuotaBytes: limits.trafficQuotaBytes,
+    }),
   }));
 }
 
@@ -337,7 +495,10 @@ function toSettings(value: unknown): BtSpaceSettings {
     || !isOptionalCount(value.DefaultQuotaBytes)
     || !isOptionalCount(value.DefaultMaxActive)
     || !isOptionalCount(value.DefaultDownloadLimit)
-    || !isOptionalCount(value.DefaultUploadLimit)) {
+    || !isOptionalCount(value.DefaultUploadLimit)
+    || !isOptionalCount(value.DefaultTrafficQuotaBytes)
+    || !isCount(value.LiveIntervalSeconds)
+    || !isCount(value.CleanupGraceDays)) {
     throw invalidResponse('BT settings');
   }
   return {
@@ -349,6 +510,11 @@ function toSettings(value: unknown): BtSpaceSettings {
       maxActive: value.DefaultMaxActive,
       downloadLimit: value.DefaultDownloadLimit,
       uploadLimit: value.DefaultUploadLimit,
+      trafficQuotaBytes: value.DefaultTrafficQuotaBytes,
+    },
+    policy: {
+      liveIntervalSeconds: value.LiveIntervalSeconds,
+      cleanupGraceDays: value.CleanupGraceDays,
     },
   };
 }
@@ -369,7 +535,9 @@ function toTorrent(value: unknown): BtSpaceTorrent {
     || !isCount(value.UploadedBytes)
     || !(value.Ratio === null || (typeof value.Ratio === 'number' && value.Ratio >= 0))
     || typeof value.Paused !== 'boolean'
+    || typeof value.QuotaPaused !== 'boolean'
     || typeof value.OverQuota !== 'boolean'
+    || typeof value.Detached !== 'boolean'
     || typeof value.Sequential !== 'boolean'
     || !isOptionalCount(value.DownloadLimit)
     || !isOptionalCount(value.UploadLimit)
@@ -392,7 +560,9 @@ function toTorrent(value: unknown): BtSpaceTorrent {
     uploadedBytes: value.UploadedBytes,
     ratio: value.Ratio,
     paused: value.Paused,
+    quotaPaused: value.QuotaPaused,
     overQuota: value.OverQuota,
+    detached: value.Detached,
     sequential: value.Sequential,
     downloadLimit: value.DownloadLimit,
     uploadLimit: value.UploadLimit,
@@ -443,10 +613,18 @@ function toTraffic(value: unknown): BtTraffic {
       if (!isRecord(user)
         || !validUuid(user.UserId)
         || !(user.Username === null || validText(user.Username, 256))
-        || !isCount(user.StreamBytes)) {
+        || !isCount(user.StreamBytes)
+        || !isCount(user.DownloadedBytes)
+        || !isCount(user.UploadedBytes)) {
         throw invalidResponse('BT traffic user');
       }
-      return { userId: user.UserId, username: user.Username, streamBytes: user.StreamBytes };
+      return {
+        userId: user.UserId,
+        username: user.Username,
+        streamBytes: user.StreamBytes,
+        downloadedBytes: user.DownloadedBytes,
+        uploadedBytes: user.UploadedBytes,
+      };
     }),
   };
 }
@@ -457,9 +635,11 @@ function toUserDetail(value: unknown): BtUserDetail {
     || typeof value.Enabled !== 'boolean'
     || !isOptionalCount(value.QuotaOverride)
     || !isOptionalCount(value.MaxActiveOverride)
+    || !isOptionalCount(value.TrafficQuotaOverride)
     || !isCount(value.UsedBytes)
     || !isCount(value.Active)
-    || !isCount(value.Torrents)) {
+    || !isCount(value.Torrents)
+    || !isCount(value.TrafficUsedBytes)) {
     throw invalidResponse('BT user');
   }
   return {
@@ -467,9 +647,11 @@ function toUserDetail(value: unknown): BtUserDetail {
     enabled: value.Enabled,
     quotaOverride: value.QuotaOverride,
     maxActiveOverride: value.MaxActiveOverride,
+    trafficQuotaOverride: value.TrafficQuotaOverride,
     usedBytes: value.UsedBytes,
     active: value.Active,
     torrents: value.Torrents,
+    trafficUsedBytes: value.TrafficUsedBytes,
   };
 }
 

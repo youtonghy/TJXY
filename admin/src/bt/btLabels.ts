@@ -27,6 +27,12 @@ export function torrentStatus(torrent: BtSpaceTorrent, tr: Translate): { label: 
   if (torrent.state === 'Downloading' && torrent.paused) {
     return { label: torrent.overQuota ? tr('Paused: over quota', '已暂停：超出配额') : tr('Paused', '已暂停'), tone: 'warning' };
   }
+  if (torrent.state === 'Downloading' && torrent.quotaPaused) {
+    return { label: tr('Paused: traffic used up', '已暂停：流量用完'), tone: 'warning' };
+  }
+  if (torrent.state === 'Completed' && torrent.detached) {
+    return { label: tr('Completed, not seeding', '已完成，未做种'), tone: 'success' };
+  }
   return { label: stateLabel(torrent.state, tr), tone: stateTones[torrent.state] };
 }
 
