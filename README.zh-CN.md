@@ -297,7 +297,7 @@ AltStore、SideStore、轻松签等侧载工具签名后安装。
 
 ### 主题、公告、排行榜与 AI 助手
 
-- **前台主题与品牌**：管理员可在 **系统设置 → 主题**（`/admin/settings/theme`）切换 `/app/` 主题，
+- **前台主题与品牌**：管理员可在 **系统 → 主题**（`/admin/settings/theme`）切换 `/app/` 主题，
   内置 **经典（Classic）**（`contentWidth`：`standard`/`wide`；`accent`：`teal`/`emerald`）和
   **影院（Cinema）**（`density`：`comfortable`/`compact`；`contentWidth`：`standard`/`wide`；
   `accent`：`crimson`/`gold`/`teal`），管理后台 `/admin/` 保持固定界面。详见
@@ -310,7 +310,7 @@ AltStore、SideStore、轻松签等侧载工具签名后安装。
   按模型配置推理强度（`off`、`low`、`medium`、`high`、`xhigh`、`max`）、自定义系统提示词、每日全站/单用户
   Token 限额以及用量统计面板。`/app/ai` 对话仅读取当前登录用户可见的媒体条目与观看记录。
 - **Emby 导入与本地元数据管理**：`/Admin/Imports/Emby` 支持从 Emby 导入数据（凭据经 `TJXY_CREDENTIAL_KEYRING`
-  加密，支持 dry-run、任务暂停/恢复以及发布到目标媒体库和用户）。在 **元数据设置** 页面中还可查看本地元数据文件
+  加密，支持 dry-run、任务暂停/恢复以及发布到目标媒体库和用户）。在 **系统 → 元数据**（`/admin/settings/metadata`）页面中还可查看本地元数据文件
   数量与占用空间、配置存储路径，并清理孤立或未登记的残留文件。
 
 ## 播放与 Jellyfin 兼容性
@@ -409,8 +409,8 @@ TJXY_JELLYFIN_WEB_DIST_DIR=/usr/share/jellyfin/web \
   revision 会删除同一条目更旧的 Pending 任务，队列维护每轮也会清理落后于当前 revision 的 Pending 任务（每轮最多
   5,000 条）。
 - **路径隔离**：`TJXY_LOCAL_REFERENCE_ROOT` 可把 STRM 目标这类绝对本地引用限制在一个绝对目录内；不设置时以文件
-  系统根为边界，生产环境应设置为媒体挂载目录，避免媒体库中的文件指向宿主机上的其他文件。`TJXY_MEDIA_BROWSER_ROOTS`
-  （或在 **系统设置** 中配置）可限制管理后台目录选择器允许浏览的宿主机根目录。
+  系统根为边界，生产环境应设置为媒体挂载目录，避免媒体库中的文件指向宿主机上的其他文件。`TJXY_MEDIA_BROWSER_ROOTS`（或 `/Admin/System/Settings` 接口中的 `MediaBrowserRoots` 字段）
+  可限制管理后台目录选择器允许浏览的宿主机根目录。
 - **数据库连接池与读取准入**：数据库连接池由请求处理与后台 worker 共用，默认 20 个连接、获取超时 10 秒；可通过
   `TJXY_DATABASE_MAX_CONNECTIONS`（`2`–`200`）和 `TJXY_DATABASE_ACQUIRE_TIMEOUT_SECONDS`（`1`–`300`）调整，总量应
   低于与其他应用共享的 PostgreSQL `max_connections`。PostgreSQL 会话会结束空闲超过 60 秒的事务，任务通知监听使用池外

@@ -398,7 +398,7 @@ do not send CORS headers).
 ### Themes, Announcements, Rankings & AI Assistant
 
 - **Client themes & branding:** administrators configure `/app/` themes under
-  **System settings → Theme** (`/admin/settings/theme`), choosing between
+  **System → Theme** (`/admin/settings/theme`), choosing between
   **Classic** (`contentWidth`: `standard` or `wide`; `accent`: `teal` or
   `emerald`) and **Cinema** (`density`: `comfortable` or `compact`;
   `contentWidth`: `standard` or `wide`; `accent`: `crimson`, `gold`, or
@@ -415,16 +415,16 @@ do not send CORS headers).
 - **AI assistant:** configure an OpenAI-compatible provider under **System → AI
   assistant** (`/admin/settings/ai`) with model discovery, connection testing,
   per-model reasoning effort (`off`, `low`, `medium`, `high`, `xhigh`, `max`),
-  custom system prompt, daily global/per-user token limits, and usage analytics
-  (`/admin/settings/ai`). Conversations in `/app/ai` only read titles and watch
+  custom system prompt, daily global/per-user token limits, and usage analytics.
+  Conversations in `/app/ai` only read titles and watch
   history visible to the signed-in user.
 - **Emby import & metadata management:** `/Admin/Imports/Emby` lets
   administrators stage an Emby import (credentials encrypted via
   `TJXY_CREDENTIAL_KEYRING`), test in dry-run mode, pause/resume jobs, and
-  publish imported data into a target library and user. Under **Metadata
-  settings**, administrators can also inspect local metadata file counts/sizes,
-  configure the local metadata path, and clean up orphaned or unregistered
-  files.
+  publish imported data into a target library and user. Under **System →
+  Metadata** (`/admin/settings/metadata`), administrators can also inspect local
+  metadata file counts/sizes, configure the local metadata path, and clean up
+  orphaned or unregistered files.
 
 ## Playback & Jellyfin Compatibility
 
@@ -582,8 +582,9 @@ playback event reporting.
   references such as STRM targets to one absolute directory; leave it unset to
   keep the file system root, and set it to the media mount in production so a
   library file cannot point at other files on the host.
-  `TJXY_MEDIA_BROWSER_ROOTS` (or **System settings**) can restrict which host
-  directories are browsable in the administrator folder picker.
+  `TJXY_MEDIA_BROWSER_ROOTS` (or the `MediaBrowserRoots` field in
+  `/Admin/System/Settings`) can restrict which host directories are browsable
+  in the administrator folder picker.
 - **Database pool & storage admission:** the database pool defaults to 20
   connections with a 10-second acquire timeout; adjust with
   `TJXY_DATABASE_MAX_CONNECTIONS` (`2`–`200`) and
