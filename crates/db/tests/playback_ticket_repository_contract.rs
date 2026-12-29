@@ -1,7 +1,7 @@
 use chrono::{Duration, TimeZone, Utc};
 use sea_orm::{
     ConnectionTrait, DatabaseConnection,
-    sea_query::{Alias, Query},
+    sea_query::{Alias, Expr, Query},
 };
 use sea_orm_migration::MigratorTrait;
 use tjxy_common::{CatalogItemId, PresentationKey, Username};
@@ -312,4 +312,120 @@ async fn issue_caps_ticket_expiry_at_the_login_session_expiry() {
         .unwrap();
 
     assert_eq!(actual_expiry, session_expiry);
+}
+
+async fn count_session_tickets(database: &DatabaseConnection, session_id: Uuid) -> i64 {
+    database
+        .query_one(
+            database.get_database_backend().build(
+                Query::select()
+                    .expr_as(Expr::col(Alias::new("id")).count(), Alias::new("count"))
+                    .from(Alias::new("playback_tickets"))
+                    .and_where(Expr::col(Alias::new("auth_session_id")).eq(session_id)),
+            ),
+        )
+        .await
+        .unwrap()
+        .unwrap()
+        .try_get("", "count")
+        .unwrap()
+}
+
+#[tokio::test]
+async fn issue_reclaims_expired_tickets_in_bounded_batches_and_preserves_valid_tickets() {
+    let fixture = fixture().await;
+    let repository = PlaybackTicketRepository::new(&fixture.database);
+    let credential = AuthRepository::new(&fixture.database)
+        .find_credential(&Username::parse("Alice").unwrap())
+        .await
+        .unwrap()
+        .unwrap();
+    let other_session = AuthRepository::new(&fixture.database)
+        .issue_session(
+            &credential,
+            SessionDraft {
+                id: Uuid::new_v4(),
+                token_digest: [2_u8; 32],
+                device_id: "tv-device".to_owned(),
+                device_name: "TV".to_owned(),
+                client_name: "TJXY TV".to_owned(),
+                client_version: "0.1.0".to_owned(),
+                created_at: fixture.now,
+                expires_at: Some(fixture.now + Duration::days(30)),
+            },
+        )
+        .await
+        .unwrap();
+
+    let mut other_expired = draft(&fixture, [199_u8; 32]);
+    other_expired.auth_session_id = other_session.id();
+    other_expired.expires_at = fixture.now + Duration::minutes(5);
+    repository.issue(other_expired).await.unwrap();
+
+    // Keep one active ticket on the primary session that must survive reclamation.
+    let mut active_ticket = draft(&fixture, [200_u8; 32]);
+    active_ticket.expires_at = fixture.now + Duration::hours(12);
+    let active_item = active_ticket.item_id;
+    let active_source = active_ticket.media_source_id;
+    repository.issue(active_ticket).await.unwrap();
+
+    // Keep the tickets live while building the backlog. Revocation lets us create
+    // more than one cleanup batch without exceeding the per-session active cap.
+    for index in 0_u8..40 {
+        let mut old = draft(&fixture, [100 + index; 32]);
+        old.expires_at = fixture.now + Duration::minutes(i64::from(index) + 1);
+        let id = old.id;
+        repository.issue(old).await.unwrap();
+        if index % 2 == 0 {
+            assert!(
+                repository
+                    .revoke(fixture.session_id, id, fixture.now)
+                    .await
+                    .unwrap()
+            );
+        }
+    }
+    assert_eq!(
+        count_session_tickets(&fixture.database, fixture.session_id).await,
+        41
+    );
+
+    // Issuing after the 40 tickets expire reclaims at most 32 rows in the first batch:
+    // 40 - 32 remaining expired + 1 existing active + 1 newly issued = 10 rows.
+    let later = fixture.now + Duration::hours(2);
+    let mut first_new = draft(&fixture, [201_u8; 32]);
+    first_new.created_at = later;
+    first_new.expires_at = later + Duration::hours(6);
+    repository.issue(first_new).await.unwrap();
+
+    assert_eq!(
+        count_session_tickets(&fixture.database, fixture.session_id).await,
+        10
+    );
+    assert_eq!(
+        count_session_tickets(&fixture.database, other_session.id()).await,
+        1
+    );
+    assert!(
+        repository
+            .authorize(&[200_u8; 32], later, active_item, active_source)
+            .await
+            .unwrap()
+            .is_some()
+    );
+
+    // A second issue clears the remaining 8 expired rows: 3 active rows remain.
+    let mut second_new = draft(&fixture, [202_u8; 32]);
+    second_new.created_at = later + Duration::seconds(1);
+    second_new.expires_at = later + Duration::hours(6);
+    repository.issue(second_new).await.unwrap();
+
+    assert_eq!(
+        count_session_tickets(&fixture.database, fixture.session_id).await,
+        3
+    );
+    assert_eq!(
+        count_session_tickets(&fixture.database, other_session.id()).await,
+        1
+    );
 }

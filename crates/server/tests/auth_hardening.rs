@@ -456,3 +456,100 @@ async fn quick_connect_code_guessing_is_throttled() {
     assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
     assert!(response.headers().contains_key(header::RETRY_AFTER));
 }
+
+#[tokio::test]
+async fn account_and_ip_rate_limits_stay_independent_across_users_and_peers() {
+    let Fixture { app, .. } = fixture().await;
+    for attempt in 0..10 {
+        let response = Login::new("alice", "wrong password")
+            .peer("198.51.100.10:5000")
+            .device(&format!("alice-dev-{attempt}"))
+            .send(&app)
+            .await;
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+    }
+
+    // Alice's account bucket applies across peers, while Bob's logins stay unaffected on both.
+    let alice_blocked = Login::new("alice", ALICE_PASSWORD)
+        .peer("198.51.100.11:5000")
+        .send(&app)
+        .await;
+    assert_eq!(alice_blocked.status(), StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(alice_blocked.headers()[header::CACHE_CONTROL], "no-store");
+    assert!(alice_blocked.headers().contains_key(header::RETRY_AFTER));
+
+    for peer in ["198.51.100.10:5000", "198.51.100.11:5000"] {
+        let bob_ok = Login::new("bob", BOB_PASSWORD).peer(peer).send(&app).await;
+        assert_eq!(bob_ok.status(), StatusCode::OK, "peer {peer}");
+    }
+
+    // Exhausting a separate peer's IP budget throttles only that peer, not other peers.
+    for _ in 0..30 {
+        let response = Login::new(" bad", "x")
+            .peer("198.51.100.12:5000")
+            .send(&app)
+            .await;
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+    }
+    let blocked_peer = Login::new("bob", BOB_PASSWORD)
+        .peer("198.51.100.12:5000")
+        .send(&app)
+        .await;
+    assert_eq!(blocked_peer.status(), StatusCode::TOO_MANY_REQUESTS);
+    let independent_peer = Login::new("bob", BOB_PASSWORD)
+        .peer("198.51.100.11:5000")
+        .send(&app)
+        .await;
+    assert_eq!(independent_peer.status(), StatusCode::OK);
+}
+
+#[tokio::test]
+async fn logout_and_account_disable_invalidate_only_scoped_sessions() {
+    let Fixture { app, bob_id } = fixture().await;
+    let admin = token_for(&app, "alice", ALICE_PASSWORD, "alice-device").await;
+    let bob_first = token_for(&app, "bob", BOB_PASSWORD, "bob-device-1").await;
+    let bob_second = token_for(&app, "bob", BOB_PASSWORD, "bob-device-2").await;
+
+    let logout = send(&app, Method::POST, "/Sessions/Logout", &bob_first, None).await;
+    assert_eq!(logout.status(), StatusCode::NO_CONTENT);
+    assert_eq!(
+        send(&app, Method::GET, "/Users/Me", &bob_first, None)
+            .await
+            .status(),
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(
+        send(&app, Method::GET, "/Users/Me", &bob_second, None)
+            .await
+            .status(),
+        StatusCode::OK
+    );
+    assert_eq!(
+        send(&app, Method::GET, "/Users/Me", &admin, None)
+            .await
+            .status(),
+        StatusCode::OK
+    );
+
+    let disable = send(
+        &app,
+        Method::POST,
+        &format!("/Users/{bob_id}/Policy"),
+        &admin,
+        Some(json!({"IsAdministrator": false, "IsDisabled": true})),
+    )
+    .await;
+    assert_eq!(disable.status(), StatusCode::NO_CONTENT);
+    assert_eq!(
+        send(&app, Method::GET, "/Users/Me", &bob_second, None)
+            .await
+            .status(),
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(
+        send(&app, Method::GET, "/Users/Me", &admin, None)
+            .await
+            .status(),
+        StatusCode::OK
+    );
+}

@@ -570,6 +570,11 @@ playback event reporting.
 - **Refresh interval & watchers:** `TJXY_MEDIA_REFRESH_INTERVAL_SECONDS`
   defaults to `3600` (hourly; `0` disables periodic refresh, max `2592000`).
   Real-time filesystem watching defaults to `TJXY_FILESYSTEM_REALTIME=true`.
+  The watcher combines duplicate paths and normally submits changes after 500 ms of quiet.
+  During continuous writes it flushes after 2 seconds or 2,048 distinct paths. If the watcher
+  misses events during an index rebuild, overflows, or fails to process a batch, the server
+  schedules account validation when the index is ready. Failed submissions retry automatically
+  with delays increasing from 1 to 30 seconds.
 - **Incremental validation & revisions:** unchanged storage observations do not
   advance catalog revisions or a directory's children revision and stop emitting
   duplicate change events; only new, modified, moved, restored, or removed
@@ -612,6 +617,10 @@ Work completed by the running version is retained for 7 days by default. Set
 `TJXY_WORK_HISTORY_RETENTION_DAYS` from `1` through `3650`, or set
 `TJXY_WORK_HISTORY_RETENTION_ENABLED=false` to suspend retention.
 
+- Issuing a playback ticket reclaims up to 32 expired tickets from that login session.
+  Separate daily session maintenance removes up to 2,000 tickets that expired at least
+  180 days ago. Viewing history and referenced login sessions stay intact without blocking
+  cleanup of other old sessions.
 - The retention worker enrolls terminal work left by earlier versions in
   batches of up to 1,000, then clears at most 100 jobs per short transaction.
 - Retired publications are re-enrolled with their job's original completion

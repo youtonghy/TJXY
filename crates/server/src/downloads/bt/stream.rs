@@ -38,6 +38,8 @@ use crate::{
 const WAIT_LIMIT: Duration = Duration::from_secs(10);
 const WAIT_STEP: Duration = Duration::from_secs(1);
 const RETRY_AFTER_SECONDS: &str = "5";
+/// Upper bound on each BT streaming read buffer, matching regular local media chunks.
+const MAX_STREAM_CHUNK_BYTES: usize = 64 * 1024;
 /// Names download clients give files that are still incomplete.
 const PARTIAL_SUFFIXES: [&str; 2] = [".part", ".!qB"];
 
@@ -365,7 +367,7 @@ async fn respond(
         return StatusCode::SERVICE_UNAVAILABLE.into_response();
     }
     let body = CountingStream::new(
-        ReaderStream::new(file.take(length)),
+        ReaderStream::with_capacity(file.take(length), stream_chunk_capacity(length)),
         service.database.clone(),
         request.user_id,
     );
@@ -377,6 +379,12 @@ async fn respond(
         content_range.as_deref(),
         Body::from_stream(body),
     )
+}
+
+fn stream_chunk_capacity(length: u64) -> usize {
+    usize::try_from(length)
+        .unwrap_or(MAX_STREAM_CHUNK_BYTES)
+        .clamp(1, MAX_STREAM_CHUNK_BYTES)
 }
 
 fn not_yet_available() -> Response {
@@ -405,5 +413,16 @@ mod tests {
             content_disposition("剧集.mkv"),
             "attachment; filename=\"__.mkv\"; filename*=UTF-8''%E5%89%A7%E9%9B%86.mkv"
         );
+    }
+
+    #[test]
+    fn stream_chunk_capacity_scales_with_length_and_caps_at_sixty_four_kib() {
+        assert_eq!(stream_chunk_capacity(0), 1);
+        assert_eq!(stream_chunk_capacity(1), 1);
+        assert_eq!(stream_chunk_capacity(512), 512);
+        assert_eq!(stream_chunk_capacity(4_096), 4_096);
+        assert_eq!(stream_chunk_capacity(65_536), MAX_STREAM_CHUNK_BYTES);
+        assert_eq!(stream_chunk_capacity(1_048_576), MAX_STREAM_CHUNK_BYTES);
+        assert_eq!(stream_chunk_capacity(u64::MAX), MAX_STREAM_CHUNK_BYTES);
     }
 }

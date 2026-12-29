@@ -10,6 +10,7 @@ use uuid::Uuid;
 use crate::CatalogPublicationError;
 
 const MAX_ACTIVE_TICKETS_PER_SESSION: i64 = 32;
+const ISSUE_EXPIRED_TICKET_PRUNE_LIMIT: u64 = 32;
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct PlaybackTicketDraft {
@@ -283,6 +284,45 @@ fn validate_draft(draft: &PlaybackTicketDraft) -> Result<(), PlaybackTicketRepos
     Ok(())
 }
 
+async fn prepare_ticket_expiry(
+    transaction: &DatabaseTransaction,
+    draft: &PlaybackTicketDraft,
+) -> Result<DateTime<Utc>, PlaybackTicketRepositoryError> {
+    // Use the existing session lookup to avoid another round trip on the common path.
+    let expired = Query::select()
+        .expr(Expr::val(1_i32))
+        .from(Alias::new("playback_tickets"))
+        .and_where(Expr::col(Alias::new("auth_session_id")).eq(draft.auth_session_id))
+        .and_where(Expr::col(Alias::new("expires_at")).lte(draft.created_at))
+        .to_owned();
+    let session_query = Query::select()
+        .column(Alias::new("expires_at"))
+        .expr_as(Expr::exists(expired), Alias::new("has_expired"))
+        .from(Alias::new("auth_sessions"))
+        .and_where(Expr::col(Alias::new("id")).eq(draft.auth_session_id))
+        .limit(1)
+        .to_owned();
+    let session = transaction
+        .query_one(transaction.get_database_backend().build(&session_query))
+        .await?
+        .ok_or(PlaybackTicketRepositoryError::SessionRejected)?;
+    let session_expiry = session.try_get::<Option<DateTime<Utc>>>("", "expires_at")?;
+    let actual_expiry = session_expiry.map_or(draft.expires_at, |expires_at| {
+        expires_at.min(draft.expires_at)
+    });
+    if session.try_get::<bool>("", "has_expired")? {
+        prune_expired_on(
+            transaction,
+            Some(draft.auth_session_id),
+            draft.created_at,
+            ISSUE_EXPIRED_TICKET_PRUNE_LIMIT,
+        )
+        .await?;
+    }
+
+    Ok(actual_expiry)
+}
+
 async fn issue_on(
     transaction: &DatabaseTransaction,
     draft: &PlaybackTicketDraft,
@@ -311,25 +351,7 @@ async fn issue_on(
         return Err(PlaybackTicketRepositoryError::SessionRejected);
     }
 
-    let session_expiry_query = Query::select()
-        .column(Alias::new("expires_at"))
-        .from(Alias::new("auth_sessions"))
-        .and_where(Expr::col(Alias::new("id")).eq(draft.auth_session_id))
-        .limit(1)
-        .to_owned();
-    let session_expiry = transaction
-        .query_one(
-            transaction
-                .get_database_backend()
-                .build(&session_expiry_query),
-        )
-        .await?
-        .ok_or(PlaybackTicketRepositoryError::SessionRejected)?
-        .try_get::<Option<DateTime<Utc>>>("", "expires_at")?;
-    let actual_expiry = session_expiry.map_or(draft.expires_at, |expires_at| {
-        expires_at.min(draft.expires_at)
-    });
-
+    let actual_expiry = prepare_ticket_expiry(transaction, draft).await?;
     let count = Query::select()
         .expr_as(Expr::col(Alias::new("id")).count(), Alias::new("count"))
         .from(Alias::new("playback_tickets"))
@@ -377,6 +399,44 @@ async fn issue_on(
         .execute(transaction.get_database_backend().build(&insert))
         .await?;
     Ok(actual_expiry)
+}
+
+/// Issuance only touches the current session. Background maintenance can also collect
+/// expired tickets for inactive sessions. Select IDs first for portable, bounded deletes.
+pub(crate) async fn prune_expired_on(
+    transaction: &DatabaseTransaction,
+    session_id: Option<Uuid>,
+    cutoff: DateTime<Utc>,
+    limit: u64,
+) -> Result<u64, DbErr> {
+    let backend = transaction.get_database_backend();
+    let mut select = Query::select();
+    select
+        .column(Alias::new("id"))
+        .from(Alias::new("playback_tickets"))
+        .and_where(Expr::col(Alias::new("expires_at")).lte(cutoff))
+        .limit(limit);
+    if let Some(session_id) = session_id {
+        select.and_where(Expr::col(Alias::new("auth_session_id")).eq(session_id));
+    }
+    let ids = transaction
+        .query_all(backend.build(&select))
+        .await?
+        .into_iter()
+        .map(|row| row.try_get::<Uuid>("", "id"))
+        .collect::<Result<Vec<_>, _>>()?;
+    if ids.is_empty() {
+        return Ok(0);
+    }
+    let delete = Query::delete()
+        .from_table(Alias::new("playback_tickets"))
+        .and_where(Expr::col(Alias::new("id")).is_in(ids))
+        .and_where(Expr::col(Alias::new("expires_at")).lte(cutoff))
+        .to_owned();
+    Ok(transaction
+        .execute(backend.build(&delete))
+        .await?
+        .rows_affected())
 }
 
 fn grant_from_row(row: &QueryResult) -> Result<PlaybackTicketGrant, PlaybackTicketRepositoryError> {

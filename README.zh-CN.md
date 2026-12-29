@@ -403,6 +403,9 @@ TJXY_JELLYFIN_WEB_DIST_DIR=/usr/share/jellyfin/web \
   `2`–`8` 作为固定目标上限（固定模式仍受负载保护，采样不可用时退回 `1`）。修改后需重启生效；SQLite 写入仍然串行。
 - **定时刷新与监听**：`TJXY_MEDIA_REFRESH_INTERVAL_SECONDS` 默认 `3600`（每小时一次；`0` 禁用，最大
   `2592000`）。实时文件系统监听默认为 `TJXY_FILESYSTEM_REALTIME=true`。
+  监听器合并重复路径，通常在静默 500 毫秒后提交。持续变更时，收集满 2 秒或达到 2,048 个不同路径就提交一批。
+  索引重建期间漏收事件、监听溢出或处理失败时，服务会在索引就绪后安排账户校验。入队失败会自动重试，
+  间隔从 1 秒逐步增加到 30 秒。
 - **增量校验与 revision**：未变化的存储观察不再推进 catalog revision，目录列表未变化时保持该目录的 children
   revision 不变，对完全相同的再次观察不再产生变更事件；只有新增、修改、移动、恢复或移除的子项才会推进它们。来源
   重建的 manifest 与当前 publication 相同时会直接复用，不再重新索引和解析元数据。入队新的 `ResolveMetadata`
@@ -429,6 +432,8 @@ TJXY_JELLYFIN_WEB_DIST_DIR=/usr/share/jellyfin/web \
 当前版本完成的工作任务默认保留 7 天。可将 `TJXY_WORK_HISTORY_RETENTION_DAYS` 设置为 `1` 至 `3650`，
 或通过 `TJXY_WORK_HISTORY_RETENTION_ENABLED=false` 暂停保留。
 
+- 新签发播放票据时，服务会顺带回收当前登录会话下最多 32 张已过期的票据。独立的每日会话维护任务还会
+  分批回收已过期至少 180 天的票据，每轮最多 2,000 张。播放历史和仍被引用的登录会话会保留，不阻塞其他旧会话清理。
 - 保留 worker 每次最多登记 1,000 条旧版本遗留的终态任务，并以每事务最多 100 条的短批次清理。
 - 退休的 publication 会按所属任务原始完成时间重新入队，也覆盖旧版本已压缩的数据；仍有活动引用或活跃任务依赖时不会
   删除。清理过期投影不会删除媒体文件。

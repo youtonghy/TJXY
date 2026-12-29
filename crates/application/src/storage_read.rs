@@ -51,23 +51,26 @@ impl ReadAvailabilityThrottle {
         }
         let now = std::time::Instant::now();
         let mut guard = self.inner.lock().expect("read availability throttle lock");
+        if let Some(recorded) = guard.get_mut(&object) {
+            if now.duration_since(*recorded) < self.window {
+                return false;
+            }
+            *recorded = now;
+            return true;
+        }
         if guard.len() >= THROTTLE_PRUNE_THRESHOLD {
             guard.retain(|_, recorded| now.duration_since(*recorded) < self.window);
         }
-        if guard.len() >= THROTTLE_PRUNE_THRESHOLD && !guard.contains_key(&object) {
+        if guard.len() >= THROTTLE_PRUNE_THRESHOLD {
             let mut oldest = guard.iter().map(|(id, at)| (*id, *at)).collect::<Vec<_>>();
-            oldest.sort_unstable_by_key(|(_, at)| *at);
-            for (id, _) in oldest.into_iter().take(THROTTLE_PRUNE_THRESHOLD / 4) {
+            let evict_count = THROTTLE_PRUNE_THRESHOLD / 4;
+            oldest.select_nth_unstable_by_key(evict_count, |(_, at)| *at);
+            for (id, _) in oldest.into_iter().take(evict_count) {
                 guard.remove(&id);
             }
         }
-        match guard.get(&object) {
-            Some(recorded) if now.duration_since(*recorded) < self.window => false,
-            _ => {
-                guard.insert(object, now);
-                true
-            }
-        }
+        guard.insert(object, now);
+        true
     }
 
     /// Clears an object's throttle entry after a failure observation so the
@@ -342,5 +345,43 @@ mod tests {
         let recent = tjxy_common::StorageObjectRecordId::new();
         assert!(throttle.should_record_present(recent));
         assert!(!throttle.should_record_present(recent));
+    }
+
+    #[test]
+    fn full_table_hot_hit_skips_eviction_and_expired_key_refreshes_in_place() {
+        let throttle = ReadAvailabilityThrottle::new(std::time::Duration::from_secs(60));
+        let hot = tjxy_common::StorageObjectRecordId::new();
+        assert!(throttle.should_record_present(hot));
+        for _ in 1..super::THROTTLE_PRUNE_THRESHOLD {
+            assert!(throttle.should_record_present(tjxy_common::StorageObjectRecordId::new()));
+        }
+        assert_eq!(
+            throttle.inner.lock().unwrap().len(),
+            super::THROTTLE_PRUNE_THRESHOLD
+        );
+
+        // Hot hit at full capacity returns immediately without evicting existing entries.
+        assert!(!throttle.should_record_present(hot));
+        assert_eq!(
+            throttle.inner.lock().unwrap().len(),
+            super::THROTTLE_PRUNE_THRESHOLD
+        );
+
+        // Failure reset still forces immediate persistence on the next read.
+        throttle.reset(hot);
+        assert!(throttle.should_record_present(hot));
+        assert_eq!(
+            throttle.inner.lock().unwrap().len(),
+            super::THROTTLE_PRUNE_THRESHOLD
+        );
+
+        // Backdate the entry instead of sleeping in a timing-sensitive test.
+        *throttle.inner.lock().unwrap().get_mut(&hot).unwrap() -= throttle.window;
+        assert!(throttle.should_record_present(hot));
+        assert!(!throttle.should_record_present(hot));
+        assert_eq!(
+            throttle.inner.lock().unwrap().len(),
+            super::THROTTLE_PRUNE_THRESHOLD
+        );
     }
 }

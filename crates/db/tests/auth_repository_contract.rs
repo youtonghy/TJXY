@@ -4,8 +4,11 @@ use sea_orm::{
     sea_query::{Alias, Expr, Query},
 };
 use sea_orm_migration::MigratorTrait;
-use tjxy_common::Username;
-use tjxy_db::{AuthRepository, AuthRepositoryError, AuthUser, SessionDraft};
+use tjxy_common::{CatalogItemId, PresentationKey, Username};
+use tjxy_db::{
+    AuthRepository, AuthRepositoryError, AuthUser, PlaybackTicketDraft, PlaybackTicketRepository,
+    SessionDraft,
+};
 use tjxy_test_support::test_database;
 use uuid::Uuid;
 
@@ -334,4 +337,213 @@ async fn administrator_policy_mutations_preserve_an_enabled_admin() {
         .unwrap();
     repository.delete_user(alice.id()).await.unwrap();
     assert!(repository.get_user(alice.id()).await.unwrap().is_none());
+}
+
+async fn insert_playback_history(
+    database: &DatabaseConnection,
+    auth_session_id: Uuid,
+    user_id: tjxy_common::UserId,
+    at: chrono::DateTime<Utc>,
+) -> Uuid {
+    let backend = database.get_database_backend();
+    let item_id = CatalogItemId::new();
+    let playback_id = Uuid::new_v4();
+    database
+        .execute(
+            backend.build(
+                Query::insert()
+                    .into_table(Alias::new("catalog_items"))
+                    .columns([
+                        Alias::new("id"),
+                        Alias::new("item_type"),
+                        Alias::new("name"),
+                        Alias::new("sort_name"),
+                        Alias::new("sort_key"),
+                        Alias::new("classification_state"),
+                        Alias::new("metadata_state"),
+                        Alias::new("structure_state"),
+                        Alias::new("source_state"),
+                        Alias::new("structure_expansion_revision"),
+                        Alias::new("source_index_revision"),
+                        Alias::new("is_present"),
+                    ])
+                    .values_panic([
+                        item_id.as_uuid().into(),
+                        "Movie".into(),
+                        "History Movie".into(),
+                        "history movie".into(),
+                        b"history movie".to_vec().into(),
+                        "Matched".into(),
+                        "Ready".into(),
+                        "NotApplicable".into(),
+                        "Indexed".into(),
+                        0_i64.into(),
+                        0_i64.into(),
+                        true.into(),
+                    ]),
+            ),
+        )
+        .await
+        .unwrap();
+    database
+        .execute(
+            backend.build(
+                Query::insert()
+                    .into_table(Alias::new("playback_sessions"))
+                    .columns([
+                        Alias::new("id"),
+                        Alias::new("auth_session_id"),
+                        Alias::new("play_session_id"),
+                        Alias::new("user_id"),
+                        Alias::new("catalog_item_id"),
+                        Alias::new("presentation_key"),
+                        Alias::new("last_position_ticks"),
+                        Alias::new("started_at"),
+                        Alias::new("last_event_at"),
+                    ])
+                    .values_panic([
+                        playback_id.into(),
+                        auth_session_id.into(),
+                        Uuid::new_v4().into(),
+                        user_id.as_uuid().into(),
+                        item_id.as_uuid().into(),
+                        PresentationKey::new().as_uuid().into(),
+                        1_000_i64.into(),
+                        at.into(),
+                        at.into(),
+                    ]),
+            ),
+        )
+        .await
+        .unwrap();
+    playback_id
+}
+
+async fn count_rows(database: &DatabaseConnection, table: &str, column: &str, id: Uuid) -> i64 {
+    let backend = database.get_database_backend();
+    database
+        .query_one(
+            backend.build(
+                Query::select()
+                    .expr_as(Expr::col(Alias::new("id")).count(), Alias::new("count"))
+                    .from(Alias::new(table))
+                    .and_where(Expr::col(Alias::new(column)).eq(id)),
+            ),
+        )
+        .await
+        .unwrap()
+        .unwrap()
+        .try_get("", "count")
+        .unwrap()
+}
+
+#[tokio::test]
+#[allow(clippy::too_many_lines)] // Exercises mixed session, ticket, and playback-history retention in one fixture.
+async fn prune_old_sessions_skips_history_and_retained_tickets_and_progresses_across_batches() {
+    let database = database().await;
+    let repository = AuthRepository::new(&database);
+    let tickets = PlaybackTicketRepository::new(&database);
+    let cutoff = Utc.with_ymd_and_hms(2026, 7, 17, 12, 0, 0).unwrap();
+    let username = Username::parse("alice").unwrap();
+    let user = repository
+        .create_user(
+            &username,
+            "$argon2id$test-only",
+            true,
+            true,
+            cutoff - Duration::days(30),
+        )
+        .await
+        .unwrap();
+    let snapshot = repository
+        .find_credential(&username)
+        .await
+        .unwrap()
+        .unwrap();
+
+    let create_session = async |days: i64, expires: Option<i64>, marker| {
+        let mut draft = session(cutoff - Duration::days(days), [marker; 32]);
+        draft.expires_at = expires.map(|n| cutoff - Duration::days(n));
+        repository
+            .issue_session(&snapshot, draft)
+            .await
+            .unwrap()
+            .id()
+    };
+    let issue_ticket = async |session_id, created: chrono::DateTime<Utc>, marker| {
+        let ticket_id = Uuid::new_v4();
+        tickets
+            .issue(PlaybackTicketDraft {
+                id: ticket_id,
+                auth_session_id: session_id,
+                user_id: user.id(),
+                item_id: CatalogItemId::new(),
+                media_source_id: PresentationKey::new(),
+                play_session_id: Uuid::new_v4(),
+                token_digest: [marker; 32],
+                expires_at: created + Duration::hours(3),
+                created_at: created,
+            })
+            .await
+            .unwrap();
+        ticket_id
+    };
+    let history = create_session(20, Some(10), 1).await;
+    let playback_id =
+        insert_playback_history(&database, history, user.id(), cutoff - Duration::days(19)).await;
+    let historical_ticket = issue_ticket(history, cutoff - Duration::days(19), 30).await;
+    let retained = create_session(19, None, 2).await;
+    let retained_ticket_id = issue_ticket(retained, cutoff - Duration::hours(1), 29).await;
+    repository
+        .revoke_session(user.id(), retained, cutoff, "logout")
+        .await
+        .unwrap();
+
+    let expired = create_session(18, Some(8), 3).await;
+    for marker in [31_u8, 32_u8] {
+        issue_ticket(expired, cutoff - Duration::days(18), marker).await;
+    }
+    let revoked = create_session(17, None, 4).await;
+    repository
+        .revoke_session(user.id(), revoked, cutoff - Duration::days(10), "logout")
+        .await
+        .unwrap();
+    let active = create_session(25, None, 5).await;
+    let recent = create_session(-1, Some(-2), 6).await;
+    assert_eq!(repository.prune_old_sessions(cutoff, 0).await.unwrap(), 0);
+    assert_eq!(
+        count_rows(&database, "playback_tickets", "id", historical_ticket).await,
+        1
+    );
+    // Old tickets are reclaimed even when the parent session holds playback history.
+    assert_eq!(repository.prune_old_sessions(cutoff, 1).await.unwrap(), 1);
+    assert_eq!(
+        count_rows(&database, "playback_tickets", "id", historical_ticket).await,
+        0
+    );
+    assert_eq!(
+        count_rows(&database, "auth_sessions", "id", expired).await,
+        0
+    );
+    assert_eq!(
+        count_rows(&database, "playback_tickets", "auth_session_id", expired).await,
+        0
+    );
+    assert_eq!(repository.prune_old_sessions(cutoff, 10).await.unwrap(), 1);
+    assert_eq!(repository.prune_old_sessions(cutoff, 10).await.unwrap(), 0);
+    assert_eq!(
+        count_rows(&database, "auth_sessions", "id", revoked).await,
+        0
+    );
+    for kept in [history, retained, active, recent] {
+        assert_eq!(count_rows(&database, "auth_sessions", "id", kept).await, 1);
+    }
+    assert_eq!(
+        count_rows(&database, "playback_sessions", "id", playback_id).await,
+        1
+    );
+    assert_eq!(
+        count_rows(&database, "playback_tickets", "id", retained_ticket_id).await,
+        1
+    );
 }

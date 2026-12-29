@@ -1,7 +1,7 @@
 //! Local filesystem implementation of the provider-neutral storage contract.
 
 use std::{
-    collections::HashMap,
+    collections::{BTreeSet, HashMap, HashSet},
     fs::Metadata,
     io::SeekFrom,
     path::{Path, PathBuf},
@@ -32,6 +32,9 @@ const MAX_INDEXED_PATHS: usize = 100_000;
 const MAX_BLOCKING_OPENS: usize = 16;
 const FILESYSTEM_OPEN_TIMEOUT: Duration = Duration::from_secs(5);
 const EVENT_CHANNEL_CAPACITY: usize = 4_096;
+const EVENT_BATCH_MAX_PATHS: usize = 2_048;
+const EVENT_BATCH_MAX_WINDOW_FACTOR: u32 = 4;
+const EVENT_BATCH_MAX_WINDOW: Duration = Duration::from_secs(5);
 const FSEVENT_WATCH_RETRIES: usize = 5;
 const FSEVENT_WATCH_RETRY_BASE_DELAY: Duration = Duration::from_millis(50);
 
@@ -45,19 +48,54 @@ pub struct FilesystemEventMonitor {
     receiver: mpsc::Receiver<notify::Result<notify::Event>>,
     overflowed: Arc<AtomicBool>,
     quiet_window: Duration,
+    max_batch_window: Duration,
+    max_batch_paths: usize,
 }
 
 impl FilesystemEventMonitor {
-    /// Waits for one quiet-window batch of filesystem event hints.
+    /// Waits for one bounded quiet-window batch of filesystem event hints.
     ///
     /// # Errors
     ///
-    /// Returns a temporary backend error when the native watcher fails or closes.
+    /// Returns a temporary backend error when the native watcher overflows, signals a rescan,
+    /// fails, or closes.
     pub async fn next_batch(&mut self) -> Result<FilesystemEventBatch, BackendError> {
+        let first = self.next_event().await?;
+        let mut paths = BTreeSet::new();
+        let deadline = tokio::time::Instant::now() + self.max_batch_window;
+        let mut event = first;
+        loop {
+            // Keep both ends of a rename together. Treat a single oversized native event
+            // as a missed batch instead of sending an unbounded scope list downstream.
+            if event.paths.len() > EVENT_BATCH_MAX_PATHS {
+                return Err(event_overflow_error());
+            }
+            paths.extend(event.paths);
+            let now = tokio::time::Instant::now();
+            if paths.len() >= self.max_batch_paths || now >= deadline {
+                break;
+            }
+            let until = deadline.min(now + self.quiet_window);
+            match tokio::time::timeout_at(until, self.next_event()).await {
+                Ok(next) => event = next?,
+                Err(_) => break,
+            }
+        }
         if self.overflowed.swap(false, Ordering::AcqRel) {
             return Err(event_overflow_error());
         }
-        let first = self
+        Ok(FilesystemEventBatch {
+            paths: paths.into_iter().collect(),
+        })
+    }
+
+    // A single receive is cancellation safe. Once it completes there is no yield point
+    // before the caller can record the change, even if a polling deadline just elapsed.
+    async fn next_event(&mut self) -> Result<notify::Event, BackendError> {
+        if self.overflowed.swap(false, Ordering::AcqRel) {
+            return Err(event_overflow_error());
+        }
+        let event = self
             .receiver
             .recv()
             .await
@@ -65,34 +103,44 @@ impl FilesystemEventMonitor {
                 message: "filesystem event watcher closed".to_owned(),
             })?
             .map_err(map_notify_error)?;
-        // A rescan hint (inotify queue overflow, FSEvents must-scan) names no paths, so it cannot
-        // be resolved to scopes; report it like a full queue so the account is validated.
-        let mut rescan = first.need_rescan();
-        let mut paths = first.paths;
-        let sleep = tokio::time::sleep(self.quiet_window);
-        tokio::pin!(sleep);
-        loop {
-            tokio::select! {
-                () = &mut sleep => break,
-                event = self.receiver.recv() => {
-                    let event = event
-                        .ok_or_else(|| BackendError::TemporarilyUnavailable {
-                            message: "filesystem event watcher closed".to_owned(),
-                        })?
-                        .map_err(map_notify_error)?;
-                    rescan |= event.need_rescan();
-                    paths.extend(event.paths);
-                    sleep.as_mut().reset(tokio::time::Instant::now() + self.quiet_window);
+        if event.need_rescan() {
+            return Err(event_overflow_error());
+        }
+        Ok(event)
+    }
+
+    /// Waits for a change and drains buffered hints while scoped inventory is paused.
+    /// An idle wait can be cancelled without losing a received event.
+    ///
+    /// # Errors
+    ///
+    /// Returns a temporary backend error on overflow, rescan, or watcher failure.
+    pub async fn wait_for_change(&mut self) -> Result<(), BackendError> {
+        self.next_event().await?;
+        for _ in 0..EVENT_CHANNEL_CAPACITY {
+            match self.receiver.try_recv() {
+                Ok(event) => {
+                    if event.map_err(map_notify_error)?.need_rescan() {
+                        return Err(event_overflow_error());
+                    }
+                }
+                Err(mpsc::error::TryRecvError::Empty) => break,
+                Err(mpsc::error::TryRecvError::Disconnected) => {
+                    return Err(BackendError::TemporarilyUnavailable {
+                        message: "filesystem event watcher closed".to_owned(),
+                    });
                 }
             }
         }
-        paths.sort();
-        paths.dedup();
-        if self.overflowed.swap(false, Ordering::AcqRel) || rescan {
-            return Err(event_overflow_error());
-        }
-        Ok(FilesystemEventBatch { paths })
+        Ok(())
     }
+}
+
+fn event_batch_max_window(quiet_window: Duration) -> Duration {
+    quiet_window
+        .saturating_mul(EVENT_BATCH_MAX_WINDOW_FACTOR)
+        .min(EVENT_BATCH_MAX_WINDOW)
+        .max(quiet_window)
 }
 
 pub struct FilesystemBackend {
@@ -326,6 +374,8 @@ impl FilesystemBackend {
             receiver,
             overflowed,
             quiet_window,
+            max_batch_window: event_batch_max_window(quiet_window),
+            max_batch_paths: EVENT_BATCH_MAX_PATHS,
         })
     }
 
@@ -341,39 +391,44 @@ impl FilesystemBackend {
         &self,
         batch: &FilesystemEventBatch,
     ) -> Result<Vec<StorageObjectId>, BackendError> {
-        let mut scopes = HashMap::<StorageObjectId, PathBuf>::new();
+        let mut candidates = HashSet::<PathBuf>::new();
         for path in &batch.paths {
             if !path.starts_with(&self.root) {
                 continue;
             }
-            let mut candidates = Vec::with_capacity(2);
             if path == &self.root {
-                candidates.push(path.clone());
+                candidates.insert(path.clone());
             } else if let Some(parent) = path.parent() {
-                candidates.push(parent.to_owned());
+                candidates.insert(parent.to_owned());
             }
-            if fs::metadata(path)
-                .await
-                .is_ok_and(|metadata| metadata.is_dir())
+            if !candidates.contains(path)
+                && fs::metadata(path)
+                    .await
+                    .is_ok_and(|metadata| metadata.is_dir())
             {
-                candidates.push(path.clone());
+                candidates.insert(path.clone());
             }
-            for candidate in candidates {
-                let canonical = match fs::canonicalize(candidate).await {
-                    Ok(path) => path,
-                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
-                    Err(error) => return Err(map_io_error(error)),
-                };
-                if !canonical.starts_with(&self.root) {
-                    continue;
-                }
-                let metadata = fs::metadata(&canonical).await.map_err(map_io_error)?;
-                if !metadata.is_dir() {
-                    continue;
-                }
-                let object = self.object_from_metadata(&canonical, &metadata)?;
-                scopes.insert(object.id().clone(), canonical);
+        }
+        let mut scopes = HashMap::<StorageObjectId, PathBuf>::new();
+        for candidate in candidates {
+            let canonical = match fs::canonicalize(candidate).await {
+                Ok(path) => path,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(error) => return Err(map_io_error(error)),
+            };
+            if !canonical.starts_with(&self.root) {
+                continue;
             }
+            let metadata = match fs::metadata(&canonical).await {
+                Ok(metadata) => metadata,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(error) => return Err(map_io_error(error)),
+            };
+            if !metadata.is_dir() {
+                continue;
+            }
+            let object = self.object_from_metadata(&canonical, &metadata)?;
+            scopes.insert(object.id().clone(), canonical);
         }
         let mut scopes = scopes.into_iter().collect::<Vec<_>>();
         scopes.sort_by(|(left, _), (right, _)| {
@@ -1008,7 +1063,27 @@ mod tests {
     };
     use tokio::sync::mpsc;
 
-    use super::{FilesystemEventMonitor, event_requires_inventory};
+    use super::{
+        EVENT_BATCH_MAX_PATHS, FilesystemEventBatch, FilesystemEventMonitor,
+        event_batch_max_window, event_requires_inventory,
+    };
+
+    fn test_monitor(
+        receiver: mpsc::Receiver<notify::Result<Event>>,
+        overflowed: Arc<AtomicBool>,
+        quiet_window: Duration,
+        max_batch_window: Duration,
+        max_batch_paths: usize,
+    ) -> FilesystemEventMonitor {
+        FilesystemEventMonitor {
+            _watcher: None,
+            receiver,
+            overflowed,
+            quiet_window,
+            max_batch_window,
+            max_batch_paths,
+        }
+    }
 
     #[tokio::test]
     async fn listing_keeps_directories_apart_from_files() {
@@ -1063,12 +1138,14 @@ mod tests {
     #[tokio::test]
     async fn event_monitor_coalesces_and_deduplicates_one_quiet_window() {
         let (sender, receiver) = mpsc::channel(4);
-        let mut monitor = FilesystemEventMonitor {
-            _watcher: None,
+        let quiet_window = Duration::from_millis(10);
+        let mut monitor = test_monitor(
             receiver,
-            overflowed: Arc::new(AtomicBool::new(false)),
-            quiet_window: Duration::from_millis(10),
-        };
+            Arc::new(AtomicBool::new(false)),
+            quiet_window,
+            event_batch_max_window(quiet_window),
+            EVENT_BATCH_MAX_PATHS,
+        );
         sender
             .send(Ok(
                 Event::new(EventKind::Any).add_path(PathBuf::from("/root/b"))
@@ -1099,12 +1176,14 @@ mod tests {
     #[tokio::test]
     async fn event_monitor_reports_a_rescan_hint_as_missed_events() {
         let (sender, receiver) = mpsc::channel(4);
-        let mut monitor = FilesystemEventMonitor {
-            _watcher: None,
+        let quiet_window = Duration::from_millis(10);
+        let mut monitor = test_monitor(
             receiver,
-            overflowed: Arc::new(AtomicBool::new(false)),
-            quiet_window: Duration::from_millis(10),
-        };
+            Arc::new(AtomicBool::new(false)),
+            quiet_window,
+            event_batch_max_window(quiet_window),
+            EVENT_BATCH_MAX_PATHS,
+        );
         sender
             .send(Ok(
                 Event::new(EventKind::Any).add_path(PathBuf::from("/root/a"))
@@ -1123,5 +1202,174 @@ mod tests {
             error,
             super::BackendError::TemporarilyUnavailable { .. }
         ));
+    }
+
+    #[tokio::test]
+    async fn event_monitor_commits_continuous_writes_when_max_batch_window_elapses() {
+        let (sender, receiver) = mpsc::channel(64);
+        let mut monitor = test_monitor(
+            receiver,
+            Arc::new(AtomicBool::new(false)),
+            Duration::from_millis(60),
+            Duration::from_millis(80),
+            EVENT_BATCH_MAX_PATHS,
+        );
+        let writer = tokio::spawn(async move {
+            for index in 0..20 {
+                let path = PathBuf::from(format!("/root/file-{}.mkv", index % 3));
+                if sender
+                    .send(Ok(
+                        Event::new(EventKind::Modify(ModifyKind::Any)).add_path(path)
+                    ))
+                    .await
+                    .is_err()
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(15)).await;
+            }
+        });
+
+        let batch = tokio::time::timeout(Duration::from_millis(250), monitor.next_batch())
+            .await
+            .expect("max batch window should commit despite continuous writes")
+            .unwrap();
+        writer.abort();
+
+        assert!(!batch.paths.is_empty());
+        assert!(batch.paths.len() <= 3);
+    }
+
+    #[tokio::test]
+    async fn event_monitor_caps_batch_paths_while_keeping_rename_pairs_and_subsequent_events() {
+        let (sender, receiver) = mpsc::channel(8);
+        let mut monitor = test_monitor(
+            receiver,
+            Arc::new(AtomicBool::new(false)),
+            Duration::from_secs(5),
+            Duration::from_secs(10),
+            2,
+        );
+        sender
+            .send(Ok(
+                Event::new(EventKind::Create(CreateKind::Any)).add_path(PathBuf::from("/root/a"))
+            ))
+            .await
+            .unwrap();
+        sender
+            .send(Ok(Event::new(EventKind::Modify(ModifyKind::Any))
+                .add_path(PathBuf::from("/root/old"))
+                .add_path(PathBuf::from("/root/new"))))
+            .await
+            .unwrap();
+        sender
+            .send(Ok(
+                Event::new(EventKind::Create(CreateKind::Any)).add_path(PathBuf::from("/root/z"))
+            ))
+            .await
+            .unwrap();
+
+        let first = tokio::time::timeout(Duration::from_millis(200), monitor.next_batch())
+            .await
+            .expect("reaching max_batch_paths should flush immediately")
+            .unwrap();
+        assert_eq!(
+            first.paths,
+            vec![
+                PathBuf::from("/root/a"),
+                PathBuf::from("/root/new"),
+                PathBuf::from("/root/old"),
+            ]
+        );
+
+        monitor.quiet_window = Duration::from_millis(10);
+        monitor.max_batch_window = Duration::from_millis(50);
+        let second = tokio::time::timeout(Duration::from_millis(200), monitor.next_batch())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(second.paths, vec![PathBuf::from("/root/z")]);
+    }
+
+    #[tokio::test]
+    async fn wait_for_change_is_cancel_safe_and_preserves_overflow_signals() {
+        let (sender, receiver) = mpsc::channel(4);
+        let overflowed = Arc::new(AtomicBool::new(false));
+        let mut monitor = test_monitor(
+            receiver,
+            Arc::clone(&overflowed),
+            Duration::from_millis(10),
+            Duration::from_millis(40),
+            EVENT_BATCH_MAX_PATHS,
+        );
+
+        assert!(
+            tokio::time::timeout(Duration::from_millis(15), monitor.wait_for_change())
+                .await
+                .is_err()
+        );
+        sender
+            .send(Ok(
+                Event::new(EventKind::Create(CreateKind::Any)).add_path(PathBuf::from("/root/a"))
+            ))
+            .await
+            .unwrap();
+        sender
+            .send(Ok(
+                Event::new(EventKind::Create(CreateKind::Any)).add_path(PathBuf::from("/root/b"))
+            ))
+            .await
+            .unwrap();
+
+        monitor.wait_for_change().await.unwrap();
+        assert!(
+            tokio::time::timeout(Duration::from_millis(15), monitor.wait_for_change())
+                .await
+                .is_err(),
+            "buffered events should have been drained synchronously"
+        );
+
+        overflowed.store(true, std::sync::atomic::Ordering::Release);
+        let error = monitor.wait_for_change().await.unwrap_err();
+        assert!(matches!(
+            error,
+            super::BackendError::TemporarilyUnavailable { .. }
+        ));
+    }
+
+    #[tokio::test]
+    async fn inventory_scopes_for_deduplicates_shared_parents_and_keeps_new_subdirectories() {
+        let root = tempfile::tempdir().unwrap();
+        let season = root.path().join("Season 1");
+        let nested = season.join("Extras");
+        std::fs::create_dir_all(&nested).unwrap();
+        std::fs::write(season.join("ep1.mkv"), b"1").unwrap();
+        std::fs::write(season.join("ep2.mkv"), b"2").unwrap();
+        std::fs::write(nested.join("trailer.mkv"), b"3").unwrap();
+        let backend = super::FilesystemBackend::new(root.path()).await.unwrap();
+        let canonical_root = backend.root_path();
+        let canonical_season = canonical_root.join("Season 1");
+        let canonical_nested = canonical_season.join("Extras");
+
+        let batch = FilesystemEventBatch {
+            paths: vec![
+                canonical_season.join("ep1.mkv"),
+                canonical_season.join("ep2.mkv"),
+                canonical_season.join("deleted.mkv"),
+                canonical_nested.clone(),
+                canonical_nested.join("trailer.mkv"),
+            ],
+        };
+
+        let scopes = backend.inventory_scopes_for(&batch).await.unwrap();
+
+        assert_eq!(scopes.len(), 2);
+        let indexed = backend.paths.read().await;
+        let resolved_paths = scopes
+            .iter()
+            .map(|id| indexed.get(id).unwrap().clone())
+            .collect::<std::collections::HashSet<_>>();
+        assert!(resolved_paths.contains(&canonical_season));
+        assert!(resolved_paths.contains(&canonical_nested));
     }
 }

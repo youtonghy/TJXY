@@ -28,7 +28,7 @@ use tjxy_db::{
 };
 use tjxy_import::{EmbyApiCredentials, EmbyApiImporter, EmbyImportError};
 use tjxy_storage::{BackendError, StorageBackend};
-use tjxy_storage_filesystem::FilesystemBackend;
+use tjxy_storage_filesystem::{FilesystemBackend, FilesystemEventBatch, FilesystemEventMonitor};
 use tracing::Instrument;
 use uuid::Uuid;
 
@@ -44,6 +44,9 @@ const LEASE_RENEW_TIMEOUT: StdDuration = StdDuration::from_secs(5);
 const IMPORT_LEASE_DURATION: Duration = Duration::minutes(5);
 const FILESYSTEM_EVENT_PRIORITY: i32 = 90;
 const FILESYSTEM_EVENT_QUIET_WINDOW: StdDuration = StdDuration::from_millis(500);
+const FILESYSTEM_EVENT_POLL_INTERVAL: StdDuration = StdDuration::from_secs(1);
+const FILESYSTEM_VALIDATION_RETRY_BASE: StdDuration = StdDuration::from_secs(1);
+const FILESYSTEM_VALIDATION_RETRY_MAX: StdDuration = StdDuration::from_secs(30);
 const HOME_CACHE_WARM_USER_LIMIT: u64 = 128;
 const SESSION_RETENTION: Duration = Duration::days(180);
 
@@ -236,79 +239,172 @@ pub(crate) fn spawn_filesystem_event_worker(
     })
 }
 
+#[derive(Default)]
+struct FilesystemEventWorkerState {
+    // Hints dropped while the path index rebuilt or after a batch/watcher failure; the next
+    // Ready pass validates the account.
+    missed_events: bool,
+    validation_failures: u32,
+}
+
+trait FilesystemEventDriver {
+    type Batch;
+
+    async fn events_allowed(&mut self) -> bool;
+    async fn wait_for_change(&mut self) -> Result<(), BackendError>;
+    async fn next_batch(&mut self) -> Result<Self::Batch, BackendError>;
+    async fn process_batch(&mut self, batch: Self::Batch) -> bool;
+    async fn validate_missed(&mut self) -> bool;
+    async fn restart_monitor(&mut self, error: &BackendError);
+}
+
+struct LiveFilesystemEventDriver {
+    database: DatabaseConnection,
+    account_id: Uuid,
+    backend: Arc<FilesystemBackend>,
+    monitor: FilesystemEventMonitor,
+}
+
+impl FilesystemEventDriver for LiveFilesystemEventDriver {
+    type Batch = FilesystemEventBatch;
+
+    async fn events_allowed(&mut self) -> bool {
+        filesystem_events_allowed(&self.database, self.account_id).await
+    }
+
+    async fn wait_for_change(&mut self) -> Result<(), BackendError> {
+        self.monitor.wait_for_change().await
+    }
+
+    async fn next_batch(&mut self) -> Result<Self::Batch, BackendError> {
+        self.monitor.next_batch().await
+    }
+
+    async fn process_batch(&mut self, batch: Self::Batch) -> bool {
+        match self.backend.inventory_scopes_for(&batch).await {
+            Ok(scopes) => match tjxy_db::StorageSyncRepository::new(&self.database)
+                .enqueue_event_scopes(self.account_id, "local", &scopes, FILESYSTEM_EVENT_PRIORITY)
+                .await
+            {
+                Ok(submissions) => {
+                    let created = submissions
+                        .iter()
+                        .filter(|submission| submission.created())
+                        .count();
+                    tracing::debug!(
+                        resolved_scopes = scopes.len(),
+                        created,
+                        joined = submissions.len().saturating_sub(created),
+                        "Filesystem event scopes enqueued or joined"
+                    );
+                    true
+                }
+                Err(error) => {
+                    tracing::error!("Filesystem event scopes could not be enqueued: {error}");
+                    false
+                }
+            },
+            Err(error) => {
+                tracing::error!("Filesystem event scopes could not be resolved: {error}");
+                false
+            }
+        }
+    }
+
+    async fn validate_missed(&mut self) -> bool {
+        validate_after_missed_events(&self.database, self.account_id).await
+    }
+
+    async fn restart_monitor(&mut self, error: &BackendError) {
+        self.monitor = restart_filesystem_monitor(&self.backend, error).await;
+    }
+}
+
+fn filesystem_validation_retry_delay(failures: u32) -> StdDuration {
+    let shift = failures.saturating_sub(1).min(5);
+    let multiplier = 1_u32 << shift;
+    FILESYSTEM_VALIDATION_RETRY_BASE
+        .saturating_mul(multiplier)
+        .min(FILESYSTEM_VALIDATION_RETRY_MAX)
+}
+
+async fn drain_events_for_duration<Driver: FilesystemEventDriver>(
+    driver: &mut Driver,
+    duration: StdDuration,
+    missed_events: &mut bool,
+) {
+    let deadline = tokio::time::Instant::now() + duration;
+    while tokio::time::Instant::now() < deadline {
+        let Ok(change) = tokio::time::timeout_at(deadline, driver.wait_for_change()).await else {
+            break;
+        };
+        *missed_events = true;
+        if let Err(error) = change {
+            // Stay in the drain loop until the deadline even after watcher errors.
+            driver.restart_monitor(&error).await;
+        }
+    }
+}
+
+async fn run_filesystem_event_step<Driver: FilesystemEventDriver>(
+    driver: &mut Driver,
+    state: &mut FilesystemEventWorkerState,
+    poll_interval: StdDuration,
+    retry_delay: impl Fn(u32) -> StdDuration,
+) {
+    if !driver.events_allowed().await {
+        // Keep draining while the path index rebuilds: the watcher's queue is bounded, and an
+        // idle reader let it overflow during every large first scan. `wait_for_change` is
+        // cancel-safe so an idle timeout never drops an already-received event or triggers a scan.
+        state.validation_failures = 0;
+        drain_events_for_duration(driver, poll_interval, &mut state.missed_events).await;
+        return;
+    }
+    if state.missed_events {
+        if driver.validate_missed().await {
+            state.missed_events = false;
+            state.validation_failures = 0;
+        } else {
+            state.validation_failures = state.validation_failures.saturating_add(1);
+            let delay = retry_delay(state.validation_failures);
+            drain_events_for_duration(driver, delay, &mut state.missed_events).await;
+        }
+        return;
+    }
+    state.missed_events = match driver.next_batch().await {
+        Ok(batch) => !driver.process_batch(batch).await,
+        Err(error) => {
+            driver.restart_monitor(&error).await;
+            true
+        }
+    };
+}
+
 async fn run_filesystem_event_worker(
     database: DatabaseConnection,
     account_id: Uuid,
     backend: Arc<FilesystemBackend>,
 ) {
-    let mut monitor = start_filesystem_monitor(&backend).await;
-    // Hints dropped while the path index rebuilt; the next Ready pass validates the account.
-    let mut missed_events = false;
+    let monitor = start_filesystem_monitor(&backend).await;
+    let mut driver = LiveFilesystemEventDriver {
+        database,
+        account_id,
+        backend,
+        monitor,
+    };
+    let mut state = FilesystemEventWorkerState::default();
     loop {
-        if !filesystem_events_allowed(&database, account_id).await {
-            // Keep reading while the path index rebuilds: the watcher's queue is bounded, and an
-            // idle reader let it overflow during every large first scan.
-            match tokio::time::timeout(StdDuration::from_secs(1), monitor.next_batch()).await {
-                Ok(Ok(_)) => missed_events = true,
-                Ok(Err(error)) => {
-                    monitor = restart_filesystem_monitor(&backend, &error).await;
-                    missed_events = true;
-                }
-                Err(_) => {}
-            }
-            continue;
-        }
-        if missed_events {
-            missed_events = !validate_after_missed_events(&database, account_id).await;
-        }
-        match monitor.next_batch().await {
-            Ok(batch) => match backend.inventory_scopes_for(&batch).await {
-                Ok(scopes) => {
-                    match tjxy_db::StorageSyncRepository::new(&database)
-                        .enqueue_event_scopes(
-                            account_id,
-                            "local",
-                            &scopes,
-                            FILESYSTEM_EVENT_PRIORITY,
-                        )
-                        .await
-                    {
-                        Ok(submissions) => {
-                            let created = submissions
-                                .iter()
-                                .filter(|submission| submission.created())
-                                .count();
-                            tracing::debug!(
-                                resolved_scopes = scopes.len(),
-                                created,
-                                joined = submissions.len().saturating_sub(created),
-                                "Filesystem event scopes enqueued or joined"
-                            );
-                        }
-                        Err(error) => {
-                            tracing::error!(
-                                "Filesystem event scopes could not be enqueued: {error}"
-                            );
-                            tokio::time::sleep(StdDuration::from_secs(1)).await;
-                        }
-                    }
-                }
-                Err(error) => {
-                    tracing::error!("Filesystem event scopes could not be resolved: {error}");
-                    tokio::time::sleep(StdDuration::from_secs(1)).await;
-                }
-            },
-            Err(error) => {
-                monitor = restart_filesystem_monitor(&backend, &error).await;
-                missed_events = true;
-            }
-        }
+        run_filesystem_event_step(
+            &mut driver,
+            &mut state,
+            FILESYSTEM_EVENT_POLL_INTERVAL,
+            filesystem_validation_retry_delay,
+        )
+        .await;
     }
 }
 
-async fn start_filesystem_monitor(
-    backend: &FilesystemBackend,
-) -> tjxy_storage_filesystem::FilesystemEventMonitor {
+async fn start_filesystem_monitor(backend: &FilesystemBackend) -> FilesystemEventMonitor {
     loop {
         match backend.watch_events(FILESYSTEM_EVENT_QUIET_WINDOW) {
             Ok(monitor) => return monitor,
@@ -327,7 +423,7 @@ async fn start_filesystem_monitor(
 async fn restart_filesystem_monitor(
     backend: &FilesystemBackend,
     error: &BackendError,
-) -> tjxy_storage_filesystem::FilesystemEventMonitor {
+) -> FilesystemEventMonitor {
     tracing::warn!(
         "Filesystem event monitor failed and will be restarted; the account will be validated: {error}"
     );
@@ -345,7 +441,7 @@ async fn validate_after_missed_events(database: &DatabaseConnection, account_id:
             tracing::info!(
                 storage_account_id = %account_id,
                 roots,
-                "Validation queued for filesystem changes missed while events were paused"
+                "Validation queued for missed filesystem changes"
             );
             true
         }
@@ -2020,5 +2116,182 @@ mod tests {
 
         assert!(!validation_error_is_terminal(&error));
         assert_eq!(validation_retry_delay(&error, 2).num_seconds(), 75);
+    }
+
+    #[test]
+    fn filesystem_validation_retry_delay_is_exponential_and_capped() {
+        assert_eq!(super::filesystem_validation_retry_delay(1).as_secs(), 1);
+        assert_eq!(super::filesystem_validation_retry_delay(2).as_secs(), 2);
+        assert_eq!(super::filesystem_validation_retry_delay(5).as_secs(), 16);
+        assert_eq!(super::filesystem_validation_retry_delay(6).as_secs(), 30);
+        assert_eq!(super::filesystem_validation_retry_delay(20).as_secs(), 30);
+    }
+
+    struct FakeFilesystemEventDriver {
+        ready: bool,
+        changes: tokio::sync::mpsc::Receiver<Result<(), BackendError>>,
+        batches: std::collections::VecDeque<Result<(), BackendError>>,
+        process_outcomes: std::collections::VecDeque<bool>,
+        validate_outcomes: std::collections::VecDeque<bool>,
+        processed_batches: usize,
+        validation_calls: usize,
+        restarts: usize,
+    }
+
+    impl FakeFilesystemEventDriver {
+        fn new() -> (Self, tokio::sync::mpsc::Sender<Result<(), BackendError>>) {
+            let (sender, changes) = tokio::sync::mpsc::channel(8);
+            (
+                Self {
+                    ready: false,
+                    changes,
+                    batches: std::collections::VecDeque::new(),
+                    process_outcomes: std::collections::VecDeque::new(),
+                    validate_outcomes: std::collections::VecDeque::new(),
+                    processed_batches: 0,
+                    validation_calls: 0,
+                    restarts: 0,
+                },
+                sender,
+            )
+        }
+    }
+
+    impl super::FilesystemEventDriver for FakeFilesystemEventDriver {
+        type Batch = ();
+
+        async fn events_allowed(&mut self) -> bool {
+            self.ready
+        }
+
+        async fn wait_for_change(&mut self) -> Result<(), BackendError> {
+            self.changes.recv().await.unwrap_or_else(|| {
+                Err(BackendError::TemporarilyUnavailable {
+                    message: "closed".to_owned(),
+                })
+            })
+        }
+
+        async fn next_batch(&mut self) -> Result<Self::Batch, BackendError> {
+            if let Some(next) = self.batches.pop_front() {
+                return next;
+            }
+            std::future::pending().await
+        }
+
+        async fn process_batch(&mut self, (): Self::Batch) -> bool {
+            self.processed_batches += 1;
+            self.process_outcomes.pop_front().unwrap_or(true)
+        }
+
+        async fn validate_missed(&mut self) -> bool {
+            self.validation_calls += 1;
+            self.validate_outcomes.pop_front().unwrap_or(true)
+        }
+
+        async fn restart_monitor(&mut self, _error: &BackendError) {
+            self.restarts += 1;
+        }
+    }
+
+    async fn event_step(
+        driver: &mut FakeFilesystemEventDriver,
+        state: &mut super::FilesystemEventWorkerState,
+    ) {
+        super::run_filesystem_event_step(driver, state, StdDuration::from_millis(15), |_| {
+            StdDuration::from_millis(10)
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn non_ready_idle_timeout_does_not_schedule_validation() {
+        let (mut driver, _sender) = FakeFilesystemEventDriver::new();
+        let mut state = super::FilesystemEventWorkerState::default();
+
+        event_step(&mut driver, &mut state).await;
+
+        assert!(!state.missed_events);
+        assert_eq!(driver.validation_calls, 0);
+
+        driver.ready = true;
+        driver.batches.push_back(Ok(()));
+        event_step(&mut driver, &mut state).await;
+
+        assert!(!state.missed_events);
+        assert_eq!(driver.validation_calls, 0);
+        assert_eq!(driver.processed_batches, 1);
+    }
+
+    #[tokio::test]
+    async fn non_ready_change_records_missed_events_and_validates_when_ready() {
+        let (mut driver, sender) = FakeFilesystemEventDriver::new();
+        let mut state = super::FilesystemEventWorkerState::default();
+        sender.send(Ok(())).await.unwrap();
+
+        event_step(&mut driver, &mut state).await;
+        assert!(state.missed_events);
+        assert_eq!(driver.validation_calls, 0);
+
+        driver.ready = true;
+        driver.validate_outcomes.push_back(true);
+        event_step(&mut driver, &mut state).await;
+        assert!(!state.missed_events);
+        assert_eq!(driver.validation_calls, 1);
+    }
+
+    #[tokio::test]
+    async fn batch_failure_and_validation_failure_retry_without_new_events() {
+        let (mut driver, _sender) = FakeFilesystemEventDriver::new();
+        driver.ready = true;
+        driver.batches.push_back(Ok(()));
+        driver.process_outcomes.push_back(false);
+        driver.validate_outcomes.push_back(false);
+        driver.validate_outcomes.push_back(true);
+        let mut state = super::FilesystemEventWorkerState::default();
+
+        // Batch resolution/enqueue failure marks missed_events.
+        event_step(&mut driver, &mut state).await;
+        assert!(state.missed_events);
+        assert_eq!(driver.processed_batches, 1);
+
+        // First validation attempt fails and backs off without blocking on next_batch().
+        tokio::time::timeout(
+            StdDuration::from_millis(200),
+            event_step(&mut driver, &mut state),
+        )
+        .await
+        .expect("failed validation should back off instead of blocking on next_batch");
+        assert!(state.missed_events);
+        assert_eq!(state.validation_failures, 1);
+        assert_eq!(driver.validation_calls, 1);
+
+        // Second attempt succeeds with no new events arriving.
+        tokio::time::timeout(
+            StdDuration::from_millis(200),
+            event_step(&mut driver, &mut state),
+        )
+        .await
+        .expect("retry should complete without waiting for new events");
+        assert!(!state.missed_events);
+        assert_eq!(state.validation_failures, 0);
+        assert_eq!(driver.validation_calls, 2);
+    }
+
+    #[tokio::test]
+    async fn watcher_error_restarts_monitor_and_marks_missed_events() {
+        let (mut driver, _sender) = FakeFilesystemEventDriver::new();
+        driver.ready = true;
+        driver
+            .batches
+            .push_back(Err(BackendError::TemporarilyUnavailable {
+                message: "overflow".to_owned(),
+            }));
+        let mut state = super::FilesystemEventWorkerState::default();
+
+        event_step(&mut driver, &mut state).await;
+
+        assert!(state.missed_events);
+        assert_eq!(driver.restarts, 1);
     }
 }

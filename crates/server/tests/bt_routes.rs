@@ -1676,3 +1676,103 @@ async fn live_events_only_show_the_callers_torrents() {
     let (status, _) = first_event(&router, "/Bt/Events", "").await;
     assert_eq!(status, StatusCode::UNAUTHORIZED);
 }
+
+#[tokio::test]
+#[allow(clippy::too_many_lines)] // Exercises full, large-range, small-range, and cancelled BT streams.
+async fn completed_bt_streams_preserve_large_small_ranges_and_cancelled_traffic() {
+    let database = database().await;
+    let fake = Arc::new(Mutex::new(FakeClients::default()));
+    let app_state = setup(&database, Arc::clone(&fake), Some(cipher())).await;
+    let router = build_router(app_state.clone());
+    let admin = login(&router, "Admin").await;
+    let viewer = login(&router, "Viewer").await;
+    let (_bt, root) = configure(&router, &admin, json!({})).await;
+    grant(&router, &admin, &viewer, json!({})).await;
+    let (_, added, _) = send(
+        &router,
+        Method::POST,
+        "/Bt/Torrents",
+        &viewer,
+        Some(json!({ "MagnetUri": MAGNET })),
+    )
+    .await;
+    let torrent_id = added["Torrent"]["Id"].as_str().unwrap().to_owned();
+
+    let payload = (0..192 * 1024_usize)
+        .map(|index| u8::try_from(index % 251).unwrap())
+        .collect::<Vec<_>>();
+    let folder = root.join(HASH).join("Show");
+    std::fs::create_dir_all(&folder).unwrap();
+    std::fs::write(folder.join("movie.mkv"), &payload).unwrap();
+    fake.lock().unwrap().torrents.get_mut(HASH).unwrap().1 = 1.0;
+    app_state.poll_downloads_once().await.unwrap();
+
+    let (_, files, _) = send(
+        &router,
+        Method::GET,
+        &format!("/Bt/Torrents/{torrent_id}/Files"),
+        &viewer,
+        None,
+    )
+    .await;
+    let file_id = files["Items"][0]["Id"].as_str().unwrap().to_owned();
+    let (_, ticket, _) = send(
+        &router,
+        Method::POST,
+        &format!("/Bt/Files/{file_id}/PlaybackTicket"),
+        &viewer,
+        None,
+    )
+    .await;
+    let stream_url = ticket["StreamUrl"].as_str().unwrap().to_owned();
+
+    // Large range spanning multiple 64 KiB chunks.
+    let (status, headers, body) = stream(&router, &stream_url, "bytes=1000-150000").await;
+    assert_eq!(status, StatusCode::PARTIAL_CONTENT);
+    assert_eq!(headers["content-range"], "bytes 1000-150000/196608");
+    assert_eq!(body, payload[1_000..=150_000]);
+
+    // Small range below 4 KiB preserves exact bounds.
+    let (status, headers, body) = stream(&router, &stream_url, "bytes=0-15").await;
+    assert_eq!(status, StatusCode::PARTIAL_CONTENT);
+    assert_eq!(headers["content-range"], "bytes 0-15/196608");
+    assert_eq!(body, payload[..16]);
+
+    // Early cancellation drops the stream after the first chunk and counts only sent bytes.
+    let response = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(&stream_url)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(response.headers()[header::CONTENT_LENGTH], "196608");
+    let mut response_body = response.into_body();
+    let first_chunk = response_body
+        .frame()
+        .await
+        .unwrap()
+        .unwrap()
+        .into_data()
+        .unwrap();
+    assert!(first_chunk.len() > 4 * 1024 && first_chunk.len() <= 64 * 1024);
+    assert_eq!(first_chunk.as_ref(), &payload[..first_chunk.len()]);
+    let cancelled_bytes = first_chunk.len();
+    drop(response_body);
+
+    let expected_total = i64::try_from(149_001 + 16 + cancelled_bytes).unwrap();
+    let mut streamed = Value::Null;
+    for _ in 0..50 {
+        let (_, traffic, _) = send(&router, Method::GET, "/Admin/Bt/Traffic", &admin, None).await;
+        streamed = traffic["Users"][0]["StreamBytes"].clone();
+        if streamed == expected_total {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    assert_eq!(streamed, expected_total);
+}

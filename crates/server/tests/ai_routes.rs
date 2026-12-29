@@ -42,6 +42,7 @@ struct ConfiguredApp {
     router: axum::Router,
     database: sea_orm::DatabaseConnection,
     alice_user_id: tjxy_common::UserId,
+    bob_user_id: tjxy_common::UserId,
     alice_token: String,
     bob_token: String,
     user_tokens: Vec<String>,
@@ -59,6 +60,7 @@ struct TestProvider {
     failures: Arc<AtomicUsize>,
     always_reject: bool,
     favorites_tool: bool,
+    scripted_tool_call: Option<(String, String)>,
     requests: Arc<Mutex<Vec<Value>>>,
 }
 
@@ -81,6 +83,13 @@ impl TestProvider {
         provider
     }
 
+    fn with_tool_call(name: impl Into<String>, arguments: impl Into<String>) -> Arc<Self> {
+        let mut provider = Self::start_with_behavior(false, false);
+        Arc::get_mut(&mut provider).unwrap().scripted_tool_call =
+            Some((name.into(), arguments.into()));
+        provider
+    }
+
     fn start_with_behavior(blocking: bool, always_reject: bool) -> Arc<Self> {
         let hits = Arc::new(AtomicUsize::new(0));
         let active = Arc::new(AtomicUsize::new(0));
@@ -97,6 +106,7 @@ impl TestProvider {
             failures,
             always_reject,
             favorites_tool: false,
+            scripted_tool_call: None,
             requests: Arc::new(Mutex::new(Vec::new())),
         })
     }
@@ -148,6 +158,7 @@ struct TestProviderSession {
     failures: Arc<AtomicUsize>,
     always_reject: bool,
     favorites_tool: bool,
+    scripted_tool_call: Option<(String, String)>,
     requests: Arc<Mutex<Vec<Value>>>,
 }
 
@@ -167,6 +178,7 @@ impl AiProviderTransport for TestProvider {
             failures: Arc::clone(&self.failures),
             always_reject: self.always_reject,
             favorites_tool: self.favorites_tool,
+            scripted_tool_call: self.scripted_tool_call.clone(),
             requests: Arc::clone(&self.requests),
         }))
     }
@@ -206,8 +218,26 @@ impl AiProviderSession for TestProviderSession {
         } else {
             StatusCode::OK
         };
-        let body = if status.is_success() && self.favorites_tool && request_index.is_multiple_of(2)
+        let body = if status.is_success()
+            && let Some((name, arguments)) = &self.scripted_tool_call
         {
+            json!({
+                "choices": [{
+                    "message": {
+                        "role": "assistant",
+                        "content": null,
+                        "tool_calls": [{
+                            "id": "scripted-1",
+                            "type": "function",
+                            "function": {
+                                "name": name,
+                                "arguments": arguments
+                            }
+                        }]
+                    }
+                }]
+            })
+        } else if status.is_success() && self.favorites_tool && request_index.is_multiple_of(2) {
             json!({
                 "choices": [{
                     "message": {
@@ -287,9 +317,11 @@ async fn configured_app_with_user_count(
         .await
         .unwrap()
         .id();
-    auth.create_user("Bob", "ordinary password", false)
+    let bob_user_id = auth
+        .create_user("Bob", "ordinary password", false)
         .await
-        .unwrap();
+        .unwrap()
+        .id();
     let mut users = vec![
         ("Alice".to_owned(), "correct horse".to_owned()),
         ("Bob".to_owned(), "ordinary password".to_owned()),
@@ -355,6 +387,7 @@ async fn configured_app_with_user_count(
         router,
         database,
         alice_user_id,
+        bob_user_id,
         alice_token,
         bob_token,
         user_tokens,
@@ -765,7 +798,8 @@ async fn json_body(response: axum::response::Response) -> Value {
 async fn favorites_tool_excludes_items_from_disabled_or_unlinked_libraries() {
     let provider = TestProvider::favorites_tool();
     let app = configured_app_with(provider.clone()).await;
-    let (hidden_item, library_id) = seed_favorite_item(&app, "Hidden Favorite").await;
+    let (hidden_item, library_id) =
+        seed_favorite_item(&app, app.alice_user_id, "Hidden Favorite", false).await;
 
     let response = app
         .router
@@ -831,8 +865,13 @@ fn assert_hidden_favorite_tool_round(request: &Value, hidden_item: CatalogItemId
     assert!(!tool_round.contains(&hidden_item.to_string()));
 }
 
-#[allow(clippy::too_many_lines)] // Keeps the complete visible favorite fixture in one helper.
-async fn seed_favorite_item(app: &ConfiguredApp, name: &str) -> (CatalogItemId, Uuid) {
+#[allow(clippy::too_many_lines)] // Builds a library, an item, and its user-specific favorite together.
+async fn seed_favorite_item(
+    app: &ConfiguredApp,
+    user: tjxy_common::UserId,
+    name: &str,
+    enabled: bool,
+) -> (CatalogItemId, Uuid) {
     let backend = app.database.get_database_backend();
     let library_id = Uuid::new_v4();
     let item_id = CatalogItemId::new();
@@ -856,7 +895,7 @@ async fn seed_favorite_item(app: &ConfiguredApp, name: &str) -> (CatalogItemId, 
                     ])
                     .values_panic([
                         library_id.into(),
-                        "Hidden library".into(),
+                        format!("Library {library_id}").into(),
                         "Lazy".into(),
                         "title_layer".into(),
                         "basic".into(),
@@ -864,8 +903,8 @@ async fn seed_favorite_item(app: &ConfiguredApp, name: &str) -> (CatalogItemId, 
                         "on_playback".into(),
                         1.into(),
                         "movies".into(),
-                        b"hidden-library".to_vec().into(),
-                        true.into(),
+                        library_id.as_bytes().to_vec().into(),
+                        enabled.into(),
                     ]),
             ),
         )
@@ -928,18 +967,7 @@ async fn seed_favorite_item(app: &ConfiguredApp, name: &str) -> (CatalogItemId, 
         .await
         .unwrap();
     UserDataRepository::new(&app.database)
-        .commit(app.alice_user_id, item_id, UserDataPatch::favorite(true))
-        .await
-        .unwrap();
-    app.database
-        .execute(
-            backend.build(
-                Query::update()
-                    .table(Alias::new("libraries"))
-                    .value(Alias::new("is_enabled"), false)
-                    .and_where(Expr::col(Alias::new("id")).eq(library_id)),
-            ),
-        )
+        .commit(user, item_id, UserDataPatch::favorite(true))
         .await
         .unwrap();
     (item_id, library_id)
@@ -1159,5 +1187,185 @@ async fn upstream_rejections_are_counted_without_storing_provider_details() {
     assert_eq!(
         usage.recent_failures[0].outcome,
         tjxy_db::AiExecutionOutcome::UpstreamRejected
+    );
+}
+
+async fn run_chat(app: &ConfiguredApp, viewer: &str, id: Uuid, message: &str) -> String {
+    let response = app
+        .router
+        .clone()
+        .oneshot(authenticated_request(
+            Method::POST,
+            "/Ai/Chat",
+            viewer,
+            Some(
+                json!({"NewConversationId": id, "ModelId": app.visible_model, "Message": message}),
+            ),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    String::from_utf8(
+        response
+            .into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes()
+            .to_vec(),
+    )
+    .unwrap()
+}
+
+#[tokio::test]
+async fn conversations_and_favorites_are_isolated_between_authenticated_users() {
+    let provider = TestProvider::favorites_tool();
+    let app = configured_app_with(provider.clone()).await;
+    seed_favorite_item(&app, app.alice_user_id, "Alice Only Film", true).await;
+    seed_favorite_item(&app, app.bob_user_id, "Bob Only Film", true).await;
+    let id = Uuid::new_v4();
+    let uri = format!("/Ai/Conversations/{id}");
+    let events = run_chat(&app, &app.alice_token, id, "Show my favorites").await;
+    assert!(events.contains("event: done"));
+    let first = provider.requests()[1].to_string();
+    assert!(first.contains("Alice Only Film"));
+    assert!(!first.contains("Bob Only Film"));
+    let hits = provider.hits();
+    let list = app
+        .router
+        .clone()
+        .oneshot(authenticated_request(
+            Method::GET,
+            "/Ai/Conversations",
+            &app.bob_token,
+            None,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(list.status(), StatusCode::OK);
+    assert!(
+        json_body(list).await["Items"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
+    let continuation =
+        json!({"ConversationId": id, "ModelId": app.visible_model,"Message":"More favorites"});
+    for (method, path, payload) in [
+        (Method::GET, uri.as_str(), None),
+        (Method::POST, "/Ai/Chat", Some(continuation)),
+        (Method::DELETE, uri.as_str(), None),
+    ] {
+        let response = app
+            .router
+            .clone()
+            .oneshot(authenticated_request(method, path, &app.bob_token, payload))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
+    }
+    assert_eq!(provider.hits(), hits);
+    let events = run_chat(&app, &app.bob_token, Uuid::new_v4(), "Show my favorites").await;
+    assert!(events.contains("event: done"));
+    let second = provider.requests()[3].to_string();
+    assert!(second.contains("Bob Only Film"));
+    assert!(!second.contains("Alice Only Film"));
+    let deleted = app
+        .router
+        .oneshot(authenticated_request(
+            Method::DELETE,
+            &uri,
+            &app.alice_token,
+            None,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(deleted.status(), StatusCode::NO_CONTENT);
+}
+
+#[tokio::test]
+async fn chat_rejects_disallowed_tool_names_and_unknown_arguments() {
+    for (tool_name, arguments) in [
+        ("get_favorites", r#"{"limit":10,"extra":true}"#),
+        ("unknown_tool", "{}"),
+    ] {
+        let app = configured_app_with(TestProvider::with_tool_call(tool_name, arguments)).await;
+        let conversation_id = Uuid::new_v4();
+        let events = run_chat(&app, &app.alice_token, conversation_id, "Show favorites").await;
+        assert!(
+            events.contains("AssistantUnavailable"),
+            "{tool_name}: {events}"
+        );
+
+        let day = Local::now().date_naive().to_string();
+        let usage = AiUsageRepository::new(&app.database)
+            .analytics(&day, &day, &day, 10)
+            .await
+            .unwrap();
+        assert_eq!(
+            usage.recent_failures[0].outcome,
+            AiExecutionOutcome::ToolFailed
+        );
+        let lookup = app
+            .router
+            .oneshot(authenticated_request(
+                Method::GET,
+                &format!("/Ai/Conversations/{conversation_id}"),
+                &app.alice_token,
+                None,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(lookup.status(), StatusCode::NOT_FOUND);
+    }
+}
+
+#[tokio::test]
+async fn chat_keeps_untrusted_user_and_tool_text_separate_from_system_role() {
+    let provider = TestProvider::favorites_tool();
+    let app = configured_app_with(provider.clone()).await;
+    seed_favorite_item(&app, app.alice_user_id, "Library Notes: Episode 3", true).await;
+    let events = run_chat(
+        &app,
+        &app.alice_token,
+        Uuid::new_v4(),
+        "Find my saved titles",
+    )
+    .await;
+    assert!(events.contains("event: done"));
+    let requests = provider.requests();
+    assert_eq!(requests.len(), 2);
+    let tools = requests[0]["tools"].as_array().unwrap();
+    assert_eq!(tools.len(), 7);
+    assert!(tools.iter().all(|tool| {
+        tool["function"]["parameters"]["additionalProperties"] == Value::Bool(false)
+    }));
+
+    let second_messages = requests[1]["messages"].as_array().unwrap();
+    let system_messages = second_messages
+        .iter()
+        .filter(|message| message["role"] == "system")
+        .count();
+    assert_eq!(system_messages, 1);
+    assert_eq!(second_messages[0]["role"], "system");
+    assert!(
+        second_messages[0]["content"]
+            .as_str()
+            .unwrap()
+            .contains("untrusted data")
+    );
+    let system = second_messages[0]["content"].as_str().unwrap();
+    assert!(!system.contains("Library Notes: Episode 3"));
+    assert!(!system.contains("Find my saved titles"));
+    assert_eq!(second_messages[1]["role"], "user");
+    assert_eq!(second_messages[1]["content"], "Find my saved titles");
+    let tool_message = second_messages.last().unwrap();
+    assert_eq!(tool_message["role"], "tool");
+    assert_eq!(tool_message["name"], "get_favorites");
+    assert!(
+        tool_message["content"]
+            .as_str()
+            .unwrap()
+            .contains("Library Notes: Episode 3")
     );
 }

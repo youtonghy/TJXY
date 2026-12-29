@@ -10,6 +10,9 @@ use uuid::Uuid;
 
 use crate::api_key::delete_for_user_on;
 
+const PRUNE_SESSION_TICKET_BATCH_SIZE: u64 = 500;
+const MAX_PRUNE_SESSION_TICKET_BATCHES: usize = 4;
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct SessionCapabilitiesDraft {
     pub playable_media_types: Vec<String>,
@@ -285,6 +288,9 @@ impl<'connection> AuthRepository<'connection> {
 
     /// Deletes a bounded batch of historical sessions older than `cutoff`.
     ///
+    /// Reclaim old playback tickets even for sessions retained by viewing history. Both kinds
+    /// of remaining references are excluded before applying the session limit.
+    ///
     /// # Errors
     ///
     /// Returns a database error when the cleanup query fails.
@@ -293,38 +299,12 @@ impl<'connection> AuthRepository<'connection> {
         cutoff: DateTime<Utc>,
         limit: u64,
     ) -> Result<u64, AuthRepositoryError> {
-        let select = Query::select()
-            .column(Alias::new("id"))
-            .from(Alias::new("auth_sessions"))
-            .and_where(Expr::col(Alias::new("created_at")).lt(cutoff))
-            .and_where(
-                Expr::col(Alias::new("revoked_at"))
-                    .is_not_null()
-                    .or(Expr::col(Alias::new("expires_at")).lt(cutoff)),
-            )
-            .order_by(Alias::new("created_at"), sea_orm::Order::Asc)
-            .limit(limit)
-            .to_owned();
-        let backend = self.database.get_database_backend();
-        let ids = self
-            .database
-            .query_all(backend.build(&select))
-            .await?
-            .into_iter()
-            .map(|row| row.try_get::<Uuid>("", "id"))
-            .collect::<Result<Vec<_>, _>>()?;
-        if ids.is_empty() {
+        if limit == 0 {
             return Ok(0);
         }
-        let delete = Query::delete()
-            .from_table(Alias::new("auth_sessions"))
-            .and_where(Expr::col(Alias::new("id")).is_in(ids))
-            .to_owned();
-        Ok(self
-            .database
-            .execute(backend.build(&delete))
-            .await?
-            .rows_affected())
+        let transaction = self.database.begin().await?;
+        let result = prune_old_sessions_in_transaction(&transaction, cutoff, limit).await;
+        finish(transaction, result).await
     }
 
     /// Creates a local user whose password is already encoded as an Argon2 PHC string.
@@ -1115,6 +1095,76 @@ pub enum AuthRepositoryError {
     Database(#[from] DbErr),
     #[error("rollback failed after {original}: {rollback}")]
     RollbackFailed { original: String, rollback: DbErr },
+}
+
+fn removable_sessions(cutoff: DateTime<Utc>) -> Cond {
+    let reference = |table: &str| {
+        Query::select()
+            .expr(Expr::val(1_i32))
+            .from(Alias::new(table))
+            .and_where(
+                Expr::col((Alias::new(table), Alias::new("auth_session_id")))
+                    .equals((Alias::new("auth_sessions"), Alias::new("id"))),
+            )
+            .to_owned()
+    };
+    Cond::all()
+        .add(Expr::col(Alias::new("created_at")).lt(cutoff))
+        .add(
+            Expr::col(Alias::new("revoked_at"))
+                .is_not_null()
+                .or(Expr::col(Alias::new("expires_at")).lt(cutoff)),
+        )
+        .add(Expr::exists(reference("playback_sessions")).not())
+        .add(Expr::exists(reference("playback_tickets")).not())
+}
+
+async fn prune_old_sessions_in_transaction(
+    transaction: &DatabaseTransaction,
+    cutoff: DateTime<Utc>,
+    limit: u64,
+) -> Result<u64, AuthRepositoryError> {
+    // An inactive viewer may never request another ticket. Bound the daily backlog work
+    // independently of the number of unreferenced sessions eligible for removal.
+    for _ in 0..MAX_PRUNE_SESSION_TICKET_BATCHES {
+        let deleted = crate::playback_ticket::prune_expired_on(
+            transaction,
+            None,
+            cutoff,
+            PRUNE_SESSION_TICKET_BATCH_SIZE,
+        )
+        .await?;
+        if deleted < PRUNE_SESSION_TICKET_BATCH_SIZE {
+            break;
+        }
+    }
+    let select = Query::select()
+        .column(Alias::new("id"))
+        .from(Alias::new("auth_sessions"))
+        .cond_where(removable_sessions(cutoff))
+        .order_by(Alias::new("created_at"), Order::Asc)
+        .order_by(Alias::new("id"), Order::Asc)
+        .limit(limit)
+        .to_owned();
+    let backend = transaction.get_database_backend();
+    let ids = transaction
+        .query_all(backend.build(&select))
+        .await?
+        .into_iter()
+        .map(|row| row.try_get::<Uuid>("", "id"))
+        .collect::<Result<Vec<_>, _>>()?;
+    if ids.is_empty() {
+        return Ok(0);
+    }
+    let delete = Query::delete()
+        .from_table(Alias::new("auth_sessions"))
+        .and_where(Expr::col(Alias::new("id")).is_in(ids))
+        .cond_where(removable_sessions(cutoff))
+        .to_owned();
+    Ok(transaction
+        .execute(backend.build(&delete))
+        .await?
+        .rows_affected())
 }
 
 async fn touch_session_activity(
